@@ -1,0 +1,141 @@
+/// Canonical serializer and round-trip tests for N-Triples, N-Quads, Turtle, TriG, and RDF-star.
+namespace rdf_turtle
+
+test "serializer: N-Triples canonical escaping and lossless round-trip" {
+    let triples: Vec<Triple> = [
+        Triple.new(
+            Subject.named_unchecked("http://example.org/s1"),
+            NamedNode.new_unchecked(RDF_TYPE.clone()),
+            Term.named_unchecked("http://schema.org/Person"),
+        ),
+        Triple.new(
+            Subject.blank_unchecked("node1"),
+            NamedNode.new_unchecked("http://example.org/bio"),
+            .Literal(Literal.simple("Line 1\nLine 2\t\"quoted\"\\slash\r\x08\x0C\x01")),
+        ),
+        Triple.new(
+            Subject.named_unchecked("http://example.org/s1"),
+            NamedNode.new_unchecked("http://example.org/label"),
+            .Literal(Literal.lang_unchecked("Café", "pt-br")),
+        ),
+        Triple.new(
+            Subject.named_unchecked("http://example.org/s1"),
+            NamedNode.new_unchecked("http://example.org/count"),
+            .Literal(Literal.integer("100")),
+        ),
+    ]
+    let nt: str = to_ntriples(triples.view_of())
+    assert nt.contains("\\u0001")
+    assert nt.contains("\\n")
+    assert nt.contains("\\\"")
+    assert nt.contains("@pt-br")
+    assert nt.contains("^^<http://www.w3.org/2001/XMLSchema#integer>")
+
+    let reparsed: Vec<Triple> = parse_ntriples(nt)?
+    assert reparsed == triples
+}
+
+test "serializer: N-Quads round-trip with default, named, and blank node graphs" {
+    let quads: Vec<Quad> = [
+        Quad.new(
+            Subject.named_unchecked("http://ex.org/s"),
+            NamedNode.new_unchecked("http://ex.org/p"),
+            .Literal(Literal.simple("def")),
+            .DefaultGraph,
+        ),
+        Quad.new(
+            Subject.named_unchecked("http://ex.org/s"),
+            NamedNode.new_unchecked("http://ex.org/p"),
+            .Literal(Literal.boolean("true")),
+            .Named(NamedNode.new_unchecked("http://ex.org/g1")),
+        ),
+        Quad.new(
+            Subject.blank_unchecked("b1"),
+            NamedNode.new_unchecked("http://ex.org/p"),
+            Term.named_unchecked("http://ex.org/o"),
+            .Blank(BlankNode.new_unchecked("gb")),
+        ),
+    ]
+    let nq: str = to_nquads(quads.view_of())
+    let reparsed: Vec<Quad> = parse_nquads(nq)?
+    assert reparsed == quads
+}
+
+test "serializer: Turtle prefix compaction, subject grouping, rdf:type 'a', and round-trip" {
+    let triples: Vec<Triple> = [
+        Triple.new(
+            Subject.named_unchecked("http://example.org/Q42"),
+            NamedNode.new_unchecked(RDF_TYPE.clone()),
+            Term.named_unchecked("http://schema.org/Person"),
+        ),
+        Triple.new(
+            Subject.named_unchecked("http://example.org/Q42"),
+            NamedNode.new_unchecked("http://schema.org/name"),
+            .Literal(Literal.lang_unchecked("Douglas Adams", "en")),
+        ),
+        Triple.new(
+            Subject.named_unchecked("http://example.org/Q42"),
+            NamedNode.new_unchecked("http://schema.org/name"),
+            .Literal(Literal.lang_unchecked("Douglas Noël Adams", "fr")),
+        ),
+        Triple.new(
+            Subject.named_unchecked("http://example.org/Q42"),
+            NamedNode.new_unchecked("http://schema.org/url"),
+            Term.named_unchecked("http://example.org/bad/local/with/slashes"),
+        ),
+        Triple.new(
+            Subject.named_unchecked("http://example.org/Q42"),
+            NamedNode.new_unchecked("http://schema.org/active"),
+            .Literal(Literal.boolean("true")),
+        ),
+    ]
+    let opts: TurtleWriteOptions = TurtleWriteOptions {
+        prefixes: [
+            ("ex", "http://example.org/"),
+            ("schema", "http://schema.org/"),
+        ],
+        base_iri: .None,
+        group_by_subject: true,
+        abbreviate_rdf_type: true,
+    }
+    let ttl: str = to_turtle(triples.view_of(), opts)
+    assert ttl.contains("@prefix ex: <http://example.org/> .")
+    assert ttl.contains("ex:Q42 a schema:Person ;")
+    assert ttl.contains(", \"Douglas Noël Adams\"@fr")
+    // IRI with slashes in suffix cannot be plain PN_LOCAL, so it falls back to `<...>`
+    assert ttl.contains("<http://example.org/bad/local/with/slashes>")
+
+    let reparsed: Vec<Triple> = parse_turtle(ttl)?
+    assert reparsed == triples
+}
+
+test "serializer: TriG and RDF-star round-trip" {
+    let qt: QuotedTriple = QuotedTriple {
+        subject: Subject.named_unchecked("http://ex.org/alice"),
+        predicate: NamedNode.new_unchecked("http://ex.org/knows"),
+        object: Term.named_unchecked("http://ex.org/bob"),
+    }
+    let quads: Vec<Quad> = [
+        Quad.new(
+            Subject.quoted(move qt),
+            NamedNode.new_unchecked("http://ex.org/certainty"),
+            .Literal(Literal.decimal("0.95")),
+            .Named(NamedNode.new_unchecked("http://ex.org/provenance")),
+        ),
+        Quad.new(
+            Subject.named_unchecked("http://ex.org/alice"),
+            NamedNode.new_unchecked(RDF_TYPE.clone()),
+            Term.named_unchecked("http://ex.org/Agent"),
+            .DefaultGraph,
+        ),
+    ]
+    let wopts: TurtleWriteOptions = TurtleWriteOptions {
+        prefixes: [("ex", "http://ex.org/")],
+        base_iri: .None,
+        group_by_subject: true,
+        abbreviate_rdf_type: true,
+    }
+    let trig: str = to_trig(quads.view_of(), wopts)
+    let reparsed: Vec<Quad> = parse_trig_with(trig, ParseOptions.with_rdf_star())?
+    assert reparsed == quads
+}

@@ -1,0 +1,71 @@
+/// Structured error diagnostics for W3C RDF 1.1 Turtle, TriG, N-Triples, N-Quads,
+/// RDF-star, and RFC 3986 / RFC 3987 IRI validation and resolution.
+namespace rdf_turtle
+
+/// Unified error type returned by all parsers, validators, and IRI resolvers in `rdf_turtle`.
+@derive(Eq, Show)
+pub enum RdfError {
+    /// Input ended unexpectedly while parsing a token or grammar production.
+    UnexpectedEof { pub at: u64 },
+    /// Encountered an unexpected byte at offset `at`.
+    UnexpectedByte { pub at: u64, pub byte: u8 },
+    /// Encountered a syntactically unexpected token where `expected` was required.
+    UnexpectedToken { pub at: u64, pub expected: str },
+    /// Input contained ill-formed UTF-8 bytes.
+    InvalidUtf8 { pub at: u64 },
+    /// Invalid backslash escape sequence inside a string, IRI, or prefixed local name.
+    InvalidEscape { pub at: u64 },
+    /// Numeric escape `\uXXXX` or `\UXXXXXXXX` encoded a surrogate or out-of-range scalar.
+    InvalidUnicodeScalar { pub at: u64, pub codepoint: u32 },
+    /// IRI failed RFC 3986 / RFC 3987 syntax or forbidden-character validation.
+    InvalidIri { pub at: u64, pub reason: str },
+    /// Relative IRI reference encountered with no active `@base` / `BASE` IRI.
+    RelativeIriWithoutBase { pub at: u64 },
+    /// Prefixed name referenced an undeclared prefix.
+    UnknownPrefix { pub at: u64, pub prefix: str },
+    /// Malformed prefix name in `@prefix` / `PREFIX` or prefixed name token.
+    InvalidPrefixName { pub at: u64 },
+    /// Malformed `BLANK_NODE_LABEL` identifier.
+    InvalidBlankNodeLabel { pub at: u64 },
+    /// Malformed BCP-47 language tag.
+    InvalidLanguageTag { pub at: u64 },
+    /// Explicit datatype forbidden for typed literals (such as `rdf:langString` in strict mode).
+    InvalidLiteralDatatype { pub at: u64 },
+    /// Malformed integer, decimal, or double numeric literal.
+    InvalidNumber { pub at: u64 },
+    /// String literal reached end of line (short string) or end of input without closing quote.
+    UnclosedString { pub at: u64 },
+    /// IRI reference `<...` reached end of input without closing `>`.
+    UnclosedIri { pub at: u64 },
+    /// Nesting of blank node property lists, collections, or quoted triples exceeded `max_depth`.
+    MaxDepthExceeded { pub at: u64, pub max_depth: u64 },
+    /// Unexpected trailing tokens after the end of a statement or line.
+    TrailingContent { pub at: u64 },
+    /// Encountered RDF-star `<< ... >>` syntax while `rdf_star` option is disabled.
+    RdfStarDisabled { pub at: u64 },
+}
+
+/// Format an `RdfError` into a concise human-readable diagnostic string.
+pub fn RdfError.format(e: RdfError) -> str {
+    match e {
+        .UnexpectedEof { at } => "unexpected end of input at byte ${at}",
+        .UnexpectedByte { at, byte } => "unexpected byte ${byte} at byte ${at}",
+        .UnexpectedToken { at, expected } => "unexpected token at byte ${at}: expected ${expected}",
+        .InvalidUtf8 { at } => "invalid UTF-8 at byte ${at}",
+        .InvalidEscape { at } => "invalid escape sequence at byte ${at}",
+        .InvalidUnicodeScalar { at, codepoint } => "invalid Unicode scalar ${codepoint} at byte ${at}",
+        .InvalidIri { at, reason } => "invalid IRI at byte ${at}: ${reason}",
+        .RelativeIriWithoutBase { at } => "relative IRI without active @base at byte ${at}",
+        .UnknownPrefix { at, prefix } => "undeclared prefix '${prefix}:' at byte ${at}",
+        .InvalidPrefixName { at } => "invalid prefix name at byte ${at}",
+        .InvalidBlankNodeLabel { at } => "invalid blank node label at byte ${at}",
+        .InvalidLanguageTag { at } => "invalid BCP-47 language tag at byte ${at}",
+        .InvalidLiteralDatatype { at } => "invalid literal datatype at byte ${at}",
+        .InvalidNumber { at } => "invalid numeric literal at byte ${at}",
+        .UnclosedString { at } => "unclosed string literal at byte ${at}",
+        .UnclosedIri { at } => "unclosed IRI reference at byte ${at}",
+        .MaxDepthExceeded { at, max_depth } => "maximum nesting depth ${max_depth} exceeded at byte ${at}",
+        .TrailingContent { at } => "unexpected trailing content at byte ${at}",
+        .RdfStarDisabled { at } => "RDF-star quoted triple at byte ${at} requires rdf_star=true",
+    }
+}

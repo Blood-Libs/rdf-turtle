@@ -1,0 +1,574 @@
+/// Canonical W3C RDF 1.1 & RDF-star serializers for N-Triples, N-Quads, Turtle, and TriG.
+namespace rdf_turtle
+
+/// Formatting options for `to_turtle` and `to_trig`.
+@derive(Eq, Show)
+pub struct TurtleWriteOptions {
+    /// Prefix declarations `(prefix_name, namespace_iri)` emitted at the top and used to compact IRIs.
+    pub prefixes: Vec<(str, str)>,
+    /// Optional `@base` IRI declaration emitted at the top.
+    pub base_iri: Option<str> = .None,
+    /// Group consecutive triples sharing the same subject (and predicate) with `;` and `,`.
+    pub group_by_subject: bool = true,
+    /// Abbreviate `rdf:type` predicate as `a`.
+    pub abbreviate_rdf_type: bool = true,
+}
+
+/// Default Turtle/TriG serialization options (no prefixes, subject grouping & `a` enabled).
+pub fn TurtleWriteOptions.default() -> TurtleWriteOptions {
+    TurtleWriteOptions {
+        prefixes: Vec.new<(str, str)>(),
+        base_iri: .None,
+        group_by_subject: true,
+        abbreviate_rdf_type: true,
+    }
+}
+
+/// Write `\uXXXX` for a 16-bit codepoint `cp`.
+priv fn write_u16_escape(mut out: std.text.Builder, cp: u32) {
+    out.push_str("\\u")
+    out.push_byte(HEX_UPPER[((cp >> 12u32) & 15u32).to_u64()])
+    out.push_byte(HEX_UPPER[((cp >> 8u32) & 15u32).to_u64()])
+    out.push_byte(HEX_UPPER[((cp >> 4u32) & 15u32).to_u64()])
+    out.push_byte(HEX_UPPER[(cp & 15u32).to_u64()])
+}
+
+/// Write `<iri>` with canonical W3C escaping for any forbidden IRIREF characters.
+priv fn write_iriref(mut out: std.text.Builder, iri: str) {
+    out.push_byte(60u8) // '<'
+    let bytes: [u8] = iri
+    let n: u64 = bytes.len()
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b < 128u8 && LUT_IRI_CLASS[b.to_u64()] == 1u8 {
+            if i > run_start {
+                out.push_str_range(iri, run_start, i - run_start)
+            }
+            write_u16_escape(mut out, b.to_u32())
+            i += 1u64
+            run_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if run_start < n {
+        out.push_str_range(iri, run_start, n - run_start)
+    }
+    out.push_byte(62u8) // '>'
+}
+
+/// Write a double-quoted W3C canonical string literal `"..."`.
+priv fn write_escaped_string(mut out: std.text.Builder, s: str) {
+    out.push_byte(34u8) // '"'
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8 || b == 9u8 || b == 8u8 || b == 12u8 || b < 32u8 || b == 127u8 {
+            if i > run_start {
+                out.push_str_range(s, run_start, i - run_start)
+            }
+            if b == 34u8 {
+                out.push_str("\\\"")
+            } else if b == 92u8 {
+                out.push_str("\\\\")
+            } else if b == 10u8 {
+                out.push_str("\\n")
+            } else if b == 13u8 {
+                out.push_str("\\r")
+            } else if b == 9u8 {
+                out.push_str("\\t")
+            } else if b == 8u8 {
+                out.push_str("\\b")
+            } else if b == 12u8 {
+                out.push_str("\\f")
+            } else {
+                write_u16_escape(mut out, b.to_u32())
+            }
+            i += 1u64
+            run_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if run_start < n {
+        out.push_str_range(s, run_start, n - run_start)
+    }
+    out.push_byte(34u8) // '"'
+}
+
+/// True if `local` can be written verbatim as an unescaped Turtle `PN_LOCAL`.
+priv fn is_plain_pn_local(local: [u8]) -> bool {
+    let n: u64 = local.len()
+    if n == 0u64 {
+        return true
+    }
+    if local[n - 1u64] == 46u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    let b0: u8 = local[0u64]
+    if b0 < 128u8 {
+        if (LUT_CHAR[b0.to_u64()] & (F_PN_U | F_DIGIT)) == 0u8 && b0 != 58u8 {
+            return false
+        }
+        i = 1u64
+    } else {
+        let Ok((c0, w0)) = try decode_utf8(local, 0u64) else {
+            return false
+        }
+        if !is_pn_chars_u(c0) {
+            return false
+        }
+        i = w0
+    }
+    while i < n {
+        let b: u8 = local[i]
+        if b < 128u8 {
+            if (LUT_CHAR[b.to_u64()] & F_PN_CHAR) != 0u8 || b == 58u8 || b == 46u8 {
+                i += 1u64
+            } else {
+                return false
+            }
+        } else {
+            let Ok((cp, w)) = try decode_utf8(local, i) else {
+                return false
+            }
+            if !is_pn_chars(cp) {
+                return false
+            }
+            i += w
+        }
+    }
+    true
+}
+
+/// Write an IRI in Turtle/TriG, compacting with the longest matching prefix whose suffix is a valid plain `PN_LOCAL`.
+priv fn write_turtle_iri(mut out: std.text.Builder, iri: str, prefixes: [(str, str)]) {
+    let iri_bytes: [u8] = iri
+    let best_idx: u64 = 0u64
+    let best_len: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < prefixes.len() {
+        let ns: str = prefixes[i].1
+        let ns_len: u64 = ns.len()
+        if ns_len > best_len && iri.starts_with(ns) {
+            if is_plain_pn_local(iri_bytes[ns_len..iri_bytes.len()]) {
+                best_idx = i
+                best_len = ns_len
+                found = true
+            }
+        }
+        i += 1u64
+    }
+    if found {
+        out.push_str(prefixes[best_idx].0)
+        out.push_byte(58u8) // ':'
+        if best_len < iri.len() {
+            out.push_str_range(iri, best_len, iri.len() - best_len)
+        }
+        return
+    }
+    write_iriref(mut out, iri)
+}
+
+/// Write a `Subject` in N-Triples / N-Quads syntax.
+priv fn write_nt_subject(mut out: std.text.Builder, s: Subject) {
+    match s {
+        .Named(n) => write_iriref(mut out, n.iri),
+        .Blank(b) => {
+            out.push_str("_:")
+            out.push_str(b.id)
+        },
+        .Quoted(qt) => {
+            let q: view QuotedTriple = qt.view()
+            out.push_str("<< ")
+            write_nt_subject(mut out, q.subject)
+            out.push_byte(32u8)
+            write_iriref(mut out, q.predicate.iri)
+            out.push_byte(32u8)
+            write_nt_term(mut out, q.object)
+            out.push_str(" >>")
+        },
+    }
+}
+
+/// Write a `Literal` in N-Triples / N-Quads syntax.
+priv fn write_nt_literal(mut out: std.text.Builder, lit: Literal) {
+    write_escaped_string(mut out, lit.value)
+    match lit.kind {
+        .Simple => {},
+        .Boolean => {
+            out.push_str("^^<")
+            out.push_str(XSD_BOOLEAN)
+            out.push_byte(62u8)
+        },
+        .Integer => {
+            out.push_str("^^<")
+            out.push_str(XSD_INTEGER)
+            out.push_byte(62u8)
+        },
+        .Decimal => {
+            out.push_str("^^<")
+            out.push_str(XSD_DECIMAL)
+            out.push_byte(62u8)
+        },
+        .Double => {
+            out.push_str("^^<")
+            out.push_str(XSD_DOUBLE)
+            out.push_byte(62u8)
+        },
+        .Lang { lang } => {
+            out.push_byte(64u8)
+            out.push_str(lang)
+        },
+        .Typed { datatype } => {
+            if datatype != XSD_STRING {
+                out.push_str("^^")
+                write_iriref(mut out, datatype)
+            }
+        },
+    }
+}
+
+/// Write a `Term` in N-Triples / N-Quads syntax.
+priv fn write_nt_term(mut out: std.text.Builder, t: Term) {
+    match t {
+        .Named(n) => write_iriref(mut out, n.iri),
+        .Blank(b) => {
+            out.push_str("_:")
+            out.push_str(b.id)
+        },
+        .Literal(lit) => write_nt_literal(mut out, lit),
+        .Quoted(qt) => {
+            let q: view QuotedTriple = qt.view()
+            out.push_str("<< ")
+            write_nt_subject(mut out, q.subject)
+            out.push_byte(32u8)
+            write_iriref(mut out, q.predicate.iri)
+            out.push_byte(32u8)
+            write_nt_term(mut out, q.object)
+            out.push_str(" >>")
+        },
+    }
+}
+
+/// Write a `Subject` in Turtle / TriG syntax.
+priv fn write_ttl_subject(mut out: std.text.Builder, s: Subject, prefixes: [(str, str)]) {
+    match s {
+        .Named(n) => write_turtle_iri(mut out, n.iri, prefixes),
+        .Blank(b) => {
+            out.push_str("_:")
+            out.push_str(b.id)
+        },
+        .Quoted(qt) => {
+            let q: view QuotedTriple = qt.view()
+            out.push_str("<< ")
+            write_ttl_subject(mut out, q.subject, prefixes)
+            out.push_byte(32u8)
+            write_turtle_iri(mut out, q.predicate.iri, prefixes)
+            out.push_byte(32u8)
+            write_ttl_term(mut out, q.object, prefixes)
+            out.push_str(" >>")
+        },
+    }
+}
+
+/// Write a `Literal` in Turtle / TriG syntax.
+priv fn write_ttl_literal(mut out: std.text.Builder, lit: Literal, prefixes: [(str, str)]) {
+    match lit.kind {
+        .Simple => write_escaped_string(mut out, lit.value),
+        .Boolean => {
+            if lit.value == "true" || lit.value == "false" {
+                out.push_str(lit.value)
+            } else {
+                write_escaped_string(mut out, lit.value)
+                out.push_str("^^")
+                write_turtle_iri(mut out, XSD_BOOLEAN, prefixes)
+            }
+        },
+        .Integer => {
+            write_escaped_string(mut out, lit.value)
+            out.push_str("^^")
+            write_turtle_iri(mut out, XSD_INTEGER, prefixes)
+        },
+        .Decimal => {
+            write_escaped_string(mut out, lit.value)
+            out.push_str("^^")
+            write_turtle_iri(mut out, XSD_DECIMAL, prefixes)
+        },
+        .Double => {
+            write_escaped_string(mut out, lit.value)
+            out.push_str("^^")
+            write_turtle_iri(mut out, XSD_DOUBLE, prefixes)
+        },
+        .Lang { lang } => {
+            write_escaped_string(mut out, lit.value)
+            out.push_byte(64u8)
+            out.push_str(lang)
+        },
+        .Typed { datatype } => {
+            write_escaped_string(mut out, lit.value)
+            if datatype != XSD_STRING {
+                out.push_str("^^")
+                write_turtle_iri(mut out, datatype, prefixes)
+            }
+        },
+    }
+}
+
+/// Write a `Term` in Turtle / TriG syntax.
+priv fn write_ttl_term(mut out: std.text.Builder, t: Term, prefixes: [(str, str)]) {
+    match t {
+        .Named(n) => write_turtle_iri(mut out, n.iri, prefixes),
+        .Blank(b) => {
+            out.push_str("_:")
+            out.push_str(b.id)
+        },
+        .Literal(lit) => write_ttl_literal(mut out, lit, prefixes),
+        .Quoted(qt) => {
+            let q: view QuotedTriple = qt.view()
+            out.push_str("<< ")
+            write_ttl_subject(mut out, q.subject, prefixes)
+            out.push_byte(32u8)
+            write_turtle_iri(mut out, q.predicate.iri, prefixes)
+            out.push_byte(32u8)
+            write_ttl_term(mut out, q.object, prefixes)
+            out.push_str(" >>")
+        },
+    }
+}
+
+/// Append canonical W3C N-Triples lines for `triples` into `out`.
+pub fn to_ntriples_into(triples: [Triple], mut out: std.text.Builder) {
+    let i: u64 = 0u64
+    let n: u64 = triples.len()
+    while i < n {
+        let t: Triple = triples[i]
+        write_nt_subject(mut out, t.subject)
+        out.push_byte(32u8)
+        write_iriref(mut out, t.predicate.iri)
+        out.push_byte(32u8)
+        write_nt_term(mut out, t.object)
+        out.push_str(" .\n")
+        i += 1u64
+    }
+}
+
+/// Serialize `triples` to canonical W3C N-Triples.
+pub fn to_ntriples(triples: [Triple]) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(triples.len() * 96u64)
+    to_ntriples_into(triples, mut out)
+    out.finish()
+}
+
+/// Append canonical W3C N-Quads lines for `quads` into `out`.
+pub fn to_nquads_into(quads: [Quad], mut out: std.text.Builder) {
+    let i: u64 = 0u64
+    let n: u64 = quads.len()
+    while i < n {
+        let q: Quad = quads[i]
+        write_nt_subject(mut out, q.subject)
+        out.push_byte(32u8)
+        write_iriref(mut out, q.predicate.iri)
+        out.push_byte(32u8)
+        write_nt_term(mut out, q.object)
+        match q.graph {
+            .DefaultGraph => {},
+            .Named(g) => {
+                out.push_byte(32u8)
+                write_iriref(mut out, g.iri)
+            },
+            .Blank(b) => {
+                out.push_str(" _:")
+                out.push_str(b.id)
+            },
+        }
+        out.push_str(" .\n")
+        i += 1u64
+    }
+}
+
+/// Serialize `quads` to canonical W3C N-Quads.
+pub fn to_nquads(quads: [Quad]) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(quads.len() * 112u64)
+    to_nquads_into(quads, mut out)
+    out.finish()
+}
+
+/// Write `@base` and `@prefix` header directives into `out`.
+priv fn write_turtle_header(mut out: std.text.Builder, opts: TurtleWriteOptions) {
+    if opts.base_iri is .Some(base) {
+        out.push_str("@base ")
+        write_iriref(mut out, base)
+        out.push_str(" .\n")
+    }
+    let i: u64 = 0u64
+    while i < opts.prefixes.len() {
+        out.push_str("@prefix ")
+        out.push_str(opts.prefixes[i].0)
+        out.push_str(": ")
+        write_iriref(mut out, opts.prefixes[i].1)
+        out.push_str(" .\n")
+        i += 1u64
+    }
+}
+
+/// Write a predicate in Turtle/TriG, abbreviating `rdf:type` as `a` when enabled.
+priv fn write_ttl_predicate(
+    mut out: std.text.Builder,
+    pred: NamedNode,
+    prefixes: [(str, str)],
+    abbreviate_type: bool,
+) {
+    if abbreviate_type && pred.iri == RDF_TYPE {
+        out.push_byte(97u8) // 'a'
+    } else {
+        write_turtle_iri(mut out, pred.iri, prefixes)
+    }
+}
+
+/// Append W3C Turtle 1.1 serialization of `triples` into `out`.
+pub fn to_turtle_into(triples: [Triple], opts: TurtleWriteOptions, mut out: std.text.Builder) {
+    write_turtle_header(mut out, opts)
+    let pview: [(str, str)] = opts.prefixes.view_of()
+    let n: u64 = triples.len()
+    if n == 0u64 {
+        return
+    }
+    if !opts.group_by_subject {
+        let i: u64 = 0u64
+        while i < n {
+            write_ttl_subject(mut out, triples[i].subject, pview)
+            out.push_byte(32u8)
+            write_ttl_predicate(mut out, triples[i].predicate, pview, opts.abbreviate_rdf_type)
+            out.push_byte(32u8)
+            write_ttl_term(mut out, triples[i].object, pview)
+            out.push_str(" .\n")
+            i += 1u64
+        }
+        return
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        if i == 0u64 {
+            write_ttl_subject(mut out, triples[i].subject, pview)
+            out.push_byte(32u8)
+            write_ttl_predicate(mut out, triples[i].predicate, pview, opts.abbreviate_rdf_type)
+            out.push_byte(32u8)
+            write_ttl_term(mut out, triples[i].object, pview)
+        } else if triples[i].subject == triples[i - 1u64].subject {
+            if triples[i].predicate == triples[i - 1u64].predicate {
+                out.push_str(", ")
+                write_ttl_term(mut out, triples[i].object, pview)
+            } else {
+                out.push_str(" ;\n    ")
+                write_ttl_predicate(mut out, triples[i].predicate, pview, opts.abbreviate_rdf_type)
+                out.push_byte(32u8)
+                write_ttl_term(mut out, triples[i].object, pview)
+            }
+        } else {
+            out.push_str(" .\n")
+            write_ttl_subject(mut out, triples[i].subject, pview)
+            out.push_byte(32u8)
+            write_ttl_predicate(mut out, triples[i].predicate, pview, opts.abbreviate_rdf_type)
+            out.push_byte(32u8)
+            write_ttl_term(mut out, triples[i].object, pview)
+        }
+        i += 1u64
+    }
+    out.push_str(" .\n")
+}
+
+/// Serialize `triples` to W3C Turtle 1.1.
+pub fn to_turtle(triples: [Triple], opts: TurtleWriteOptions) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(triples.len() * 80u64 + 64u64)
+    to_turtle_into(triples, opts, mut out)
+    out.finish()
+}
+
+/// Append W3C TriG 1.1 serialization of `quads` into `out`.
+pub fn to_trig_into(quads: [Quad], opts: TurtleWriteOptions, mut out: std.text.Builder) {
+    write_turtle_header(mut out, opts)
+    let pview: [(str, str)] = opts.prefixes.view_of()
+    let n: u64 = quads.len()
+    if n == 0u64 {
+        return
+    }
+    let in_block: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let same_graph: bool = i > 0u64 && quads[i].graph == quads[i - 1u64].graph
+        if !same_graph {
+            if i > 0u64 {
+                out.push_str(" .\n")
+                if in_block {
+                    out.push_str("}\n")
+                    in_block = false
+                }
+            }
+            match quads[i].graph {
+                .DefaultGraph => {
+                    in_block = false
+                },
+                .Named(g) => {
+                    write_turtle_iri(mut out, g.iri, pview)
+                    out.push_str(" {\n")
+                    in_block = true
+                },
+                .Blank(b) => {
+                    out.push_str("_:")
+                    out.push_str(b.id)
+                    out.push_str(" {\n")
+                    in_block = true
+                },
+            }
+            if in_block {
+                out.push_str("    ")
+            }
+            write_ttl_subject(mut out, quads[i].subject, pview)
+            out.push_byte(32u8)
+            write_ttl_predicate(mut out, quads[i].predicate, pview, opts.abbreviate_rdf_type)
+            out.push_byte(32u8)
+            write_ttl_term(mut out, quads[i].object, pview)
+        } else if opts.group_by_subject && quads[i].subject == quads[i - 1u64].subject {
+            if quads[i].predicate == quads[i - 1u64].predicate {
+                out.push_str(", ")
+                write_ttl_term(mut out, quads[i].object, pview)
+            } else {
+                out.push_str(if in_block { " ;\n        " } else { " ;\n    " })
+                write_ttl_predicate(mut out, quads[i].predicate, pview, opts.abbreviate_rdf_type)
+                out.push_byte(32u8)
+                write_ttl_term(mut out, quads[i].object, pview)
+            }
+        } else {
+            out.push_str(" .\n")
+            if in_block {
+                out.push_str("    ")
+            }
+            write_ttl_subject(mut out, quads[i].subject, pview)
+            out.push_byte(32u8)
+            write_ttl_predicate(mut out, quads[i].predicate, pview, opts.abbreviate_rdf_type)
+            out.push_byte(32u8)
+            write_ttl_term(mut out, quads[i].object, pview)
+        }
+        i += 1u64
+    }
+    out.push_str(" .\n")
+    if in_block {
+        out.push_str("}\n")
+    }
+}
+
+/// Serialize `quads` to W3C TriG 1.1.
+pub fn to_trig(quads: [Quad], opts: TurtleWriteOptions) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(quads.len() * 96u64 + 64u64)
+    to_trig_into(quads, opts, mut out)
+    out.finish()
+}

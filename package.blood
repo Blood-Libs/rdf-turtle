@@ -1,0 +1,11 @@
+/// Pure Blood W3C RDF 1.1 Turtle, TriG, N-Triples, and N-Quads parser,
+/// RFC 3986 / RFC 3987 IRI validator and relative resolver, RDF-star quoted triple support,
+/// and canonical W3C serializers.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "rdf_turtle"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

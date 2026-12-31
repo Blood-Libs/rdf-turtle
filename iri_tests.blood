@@ -1,0 +1,105 @@
+/// RFC 3986 §5.4 normal & abnormal relative IRI resolution vectors and strict RFC 3986/3987 validation tests.
+namespace rdf_turtle
+
+test "iri: RFC 3986 section 5.4.1 normal examples" {
+    let base: str = "http://a/b/c/d;p?q"
+    assert resolve_iri(base, "g:h")? == "g:h"
+    assert resolve_iri(base, "g")? == "http://a/b/c/g"
+    assert resolve_iri(base, "./g")? == "http://a/b/c/g"
+    assert resolve_iri(base, "g/")? == "http://a/b/c/g/"
+    assert resolve_iri(base, "/g")? == "http://a/g"
+    assert resolve_iri(base, "//g")? == "http://g"
+    assert resolve_iri(base, "?y")? == "http://a/b/c/d;p?y"
+    assert resolve_iri(base, "g?y")? == "http://a/b/c/g?y"
+    assert resolve_iri(base, "#s")? == "http://a/b/c/d;p?q#s"
+    assert resolve_iri(base, "g#s")? == "http://a/b/c/g#s"
+    assert resolve_iri(base, "g?y#s")? == "http://a/b/c/g?y#s"
+    assert resolve_iri(base, ";x")? == "http://a/b/c/;x"
+    assert resolve_iri(base, "g;x")? == "http://a/b/c/g;x"
+    assert resolve_iri(base, "g;x?y#s")? == "http://a/b/c/g;x?y#s"
+    assert resolve_iri(base, "")? == "http://a/b/c/d;p?q"
+    assert resolve_iri(base, ".")? == "http://a/b/c/"
+    assert resolve_iri(base, "./")? == "http://a/b/c/"
+    assert resolve_iri(base, "..")? == "http://a/b/"
+    assert resolve_iri(base, "../")? == "http://a/b/"
+    assert resolve_iri(base, "../g")? == "http://a/b/g"
+    assert resolve_iri(base, "../..")? == "http://a/"
+    assert resolve_iri(base, "../../")? == "http://a/"
+    assert resolve_iri(base, "../../g")? == "http://a/g"
+}
+
+test "iri: RFC 3986 section 5.4.2 abnormal examples" {
+    let base: str = "http://a/b/c/d;p?q"
+    assert resolve_iri(base, "../../../g")? == "http://a/g"
+    assert resolve_iri(base, "../../../../g")? == "http://a/g"
+    assert resolve_iri(base, "/./g")? == "http://a/g"
+    assert resolve_iri(base, "/../g")? == "http://a/g"
+    assert resolve_iri(base, "g.")? == "http://a/b/c/g."
+    assert resolve_iri(base, ".g")? == "http://a/b/c/.g"
+    assert resolve_iri(base, "g..")? == "http://a/b/c/g.."
+    assert resolve_iri(base, "..g")? == "http://a/b/c/..g"
+    assert resolve_iri(base, "./../g")? == "http://a/b/g"
+    assert resolve_iri(base, "./g/.")? == "http://a/b/c/g/"
+    assert resolve_iri(base, "g/./h")? == "http://a/b/c/g/h"
+    assert resolve_iri(base, "g/../h")? == "http://a/b/c/h"
+    assert resolve_iri(base, "g;x=1/./y")? == "http://a/b/c/g;x=1/y"
+    assert resolve_iri(base, "g;x=1/../y")? == "http://a/b/c/y"
+    assert resolve_iri(base, "g?y/./x")? == "http://a/b/c/g?y/./x"
+    assert resolve_iri(base, "g?y/../x")? == "http://a/b/c/g?y/../x"
+    assert resolve_iri(base, "g#s/./x")? == "http://a/b/c/g#s/./x"
+    assert resolve_iri(base, "g#s/../x")? == "http://a/b/c/g#s/../x"
+    assert resolve_iri(base, "http:g")? == "http:g"
+}
+
+test "iri: base without path and base with fragment" {
+    assert resolve_iri("http://example.org", "foo")? == "http://example.org/foo"
+    assert resolve_iri("http://example.org", "./bar")? == "http://example.org/bar"
+    assert resolve_iri("http://example.org/dir/file#old", "")? == "http://example.org/dir/file"
+    assert resolve_iri("http://example.org/dir/file#old", "#new")? == "http://example.org/dir/file#new"
+    assert resolve_iri("urn:isbn:0451450523", "other")? == "urn:other"
+    assert resolve_iri("https://[::1]:8080/a/b", "../c")? == "https://[::1]:8080/c"
+    assert resolve_iri("http://example.org/a/b", "http://other.org/x/../y")? == "http://other.org/y"
+}
+
+test "iri: strict validation accepts valid IRIs and RFC 3987 Unicode" {
+    validate_iri("http://example.org/resource#frag")?
+    validate_iri("https://user:pass@[2001:db8::1]:8443/path?a=1&b=%20#top")?
+    validate_iri("urn:uuid:6e8bc430-9c3a-11d9-9669-0800200c9a66")?
+    validate_iri("http://example.org/café/日本語/Ελληνικά")?
+    validate_iri_ref("relative/path?x=1#y")?
+    validate_iri_ref("")?
+    validate_iri_ref("#only-frag")?
+}
+
+test "iri: strict validation rejects forbidden chars, bad percent, missing scheme, bad ports" {
+    let bad_iris: [str; 17] = [
+        "",
+        "relative/path",
+        "123://bad-scheme",
+        "http://example.org/with space",
+        "http://example.org/with<lt",
+        "http://example.org/with>gt",
+        "http://example.org/with\"quote",
+        "http://example.org/with{brace}",
+        "http://example.org/with|pipe",
+        "http://example.org/with^caret",
+        "http://example.org/with`tick",
+        "http://example.org/with\\slash",
+        "http://example.org/bad%2",
+        "http://example.org/bad%ZZ",
+        "http://example.org:abc/port",
+        "http://[::1/unclosed",
+        "http://example.org/a#b#c",
+    ]
+    for iri in bad_iris {
+        let r: Result<(), RdfError> = try validate_iri(iri)
+        assert r.is_err()
+    }
+    // Control bytes 0x00 and 0x1F rejected
+    let ctrl: [u8; 10] = [104u8, 116u8, 116u8, 112u8, 58u8, 47u8, 47u8, 97u8, 47u8, 0x07u8]
+    let r_ctrl: Result<ParsedIri, RdfError> = try parse_iri_ref_bytes(ctrl, 0u64, true)
+    assert r_ctrl.is_err()
+    // Colon in first segment of schemeless relative reference rejected
+    let r_col: Result<(), RdfError> = try validate_iri_ref("123:bar")
+    assert r_col.is_err()
+}

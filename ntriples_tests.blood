@@ -1,0 +1,117 @@
+/// W3C RDF 1.1 N-Triples, N-Quads, and RDF-star line-format parser tests.
+namespace rdf_turtle
+
+test "ntriples: basic triples, blank nodes, literals, comments, CRLF" {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("# Header comment\n")
+    b.push_str("\r\n")
+    b.push_str("<http://example.org/s1> <http://example.org/p1> <http://example.org/o1> .\n")
+    b.push_str("_:b0 <http://example.org/name> \"Alice\\tSmith\\nLine2\\\"\\\\\\'\\b\\f\\r\" .\r\n")
+    b.push_str("<http://example.org/s1> <http://example.org/label> \"Olá\"@pt-BR . # inline comment\n")
+    b.push_str("<http://example.org/s1> <http://example.org/age> \"42\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n")
+    b.push_str("<http://example.org/s1> <http://example.org/str> \"plain\"^^<http://www.w3.org/2001/XMLSchema#string> .")
+    let doc: str = b.finish()
+
+    let triples: Vec<Triple> = parse_ntriples(doc)?
+    assert triples.len() == 5u64
+    assert triples[0u64].subject == Subject.named_unchecked("http://example.org/s1")
+    assert triples[0u64].predicate == NamedNode.new_unchecked("http://example.org/p1")
+    assert triples[0u64].object == Term.named_unchecked("http://example.org/o1")
+
+    assert triples[1u64].subject == Subject.blank_unchecked("b0")
+    let want_esc: std.text.Builder = std.text.Builder.new()
+    want_esc.push_str("Alice\tSmith\nLine2\"\\'")
+    want_esc.push_byte(8u8)
+    want_esc.push_byte(12u8)
+    want_esc.push_byte(13u8)
+    assert triples[1u64].object == .Literal(Literal.simple(want_esc.finish()))
+
+    assert triples[2u64].object == .Literal(Literal.lang_unchecked("Olá", "pt-br"))
+    if triples[2u64].object is .Literal(lit_lang) {
+        assert lit_lang.datatype() == RDF_LANG_STRING
+        assert lit_lang.language() == .Some("pt-br")
+    } else {
+        assert false
+    }
+
+    assert triples[3u64].object == .Literal(Literal.integer("42"))
+    if triples[3u64].object is .Literal(lit_int) {
+        assert lit_int.datatype() == XSD_INTEGER
+    } else {
+        assert false
+    }
+
+    // xsd:string normalizes to Simple literal
+    assert triples[4u64].object == .Literal(Literal.simple("plain"))
+    if triples[4u64].object is .Literal(lit_str) {
+        assert lit_str.is_simple()
+        assert lit_str.datatype() == XSD_STRING
+    } else {
+        assert false
+    }
+}
+
+test "ntriples: unicode escapes \\uXXXX and \\UXXXXXXXX in literals and IRIs" {
+    let doc: str = "<http://example.org/\\u0061\\U0001F680> <http://example.org/p> \"\\u00E9\\U0001F600\" .\n"
+    let triples: Vec<Triple> = parse_ntriples(doc)?
+    assert triples.len() == 1u64
+    assert triples[0u64].subject == Subject.named_unchecked("http://example.org/a🚀")
+    assert triples[0u64].object == .Literal(Literal.simple("é😀"))
+}
+
+test "nquads: default, named IRI, and blank node graphs" {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("<http://ex.org/s> <http://ex.org/p> \"default\" .\n")
+    b.push_str("<http://ex.org/s> <http://ex.org/p> \"named\" <http://ex.org/g1> .\n")
+    b.push_str("_:s1 <http://ex.org/p> <http://ex.org/o> _:g_blank .\n")
+    let doc: str = b.finish()
+
+    let quads: Vec<Quad> = parse_nquads(doc)?
+    assert quads.len() == 3u64
+    assert quads[0u64].graph == .DefaultGraph
+    assert quads[1u64].graph == .Named(NamedNode.new_unchecked("http://ex.org/g1"))
+    assert quads[2u64].graph == .Blank(BlankNode.new_unchecked("g_blank"))
+}
+
+test "ntriples & nquads: RDF-star quoted triples" {
+    let nt: str = "<< <http://ex.org/s> <http://ex.org/p> \"v\" >> <http://ex.org/cert> \"0.9\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n"
+    // Rejected when rdf_star = false
+    let r_off: Result<Vec<Triple>, RdfError> = try parse_ntriples(nt)
+    assert r_off.is_err()
+
+    // Accepted when rdf_star = true
+    let triples: Vec<Triple> = parse_ntriples_with(nt, ParseOptions.with_rdf_star())?
+    assert triples.len() == 1u64
+    let expected_qt: QuotedTriple = QuotedTriple {
+        subject: Subject.named_unchecked("http://ex.org/s"),
+        predicate: NamedNode.new_unchecked("http://ex.org/p"),
+        object: .Literal(Literal.simple("v")),
+    }
+    assert triples[0u64].subject == Subject.quoted(move expected_qt)
+
+    let nq: str = "<http://ex.org/a> <http://ex.org/says> << <http://ex.org/b> <http://ex.org/k> <http://ex.org/c> >> <http://ex.org/g> .\n"
+    let quads: Vec<Quad> = parse_nquads_with(nq, ParseOptions.with_rdf_star())?
+    assert quads.len() == 1u64
+    assert quads[0u64].graph == .Named(NamedNode.new_unchecked("http://ex.org/g"))
+}
+
+test "ntriples & nquads: malformed inputs rejected" {
+    let bad_nt: [str; 12] = [
+        "<relative> <http://ex.org/p> <http://ex.org/o> .",
+        "<http://ex.org/s> <http://ex.org/p> <http://ex.org/o>",
+        "<http://ex.org/s>\n<http://ex.org/p> <http://ex.org/o> .",
+        "<http://ex.org/s> <http://ex.org/p> 'single' .",
+        "<http://ex.org/s> <http://ex.org/p> \"unclosed .",
+        "<http://ex.org/s> <http://ex.org/p> \"line\nbreak\" .",
+        "<http://ex.org/s> <http://ex.org/p> \"x\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString> .",
+        "<http://ex.org/s> <http://ex.org/p> \"x\" . <http://ex.org/s2> <http://ex.org/p> \"y\" .",
+        "<http://ex.org/s> <http://ex.org/p> \"x\" <http://ex.org/g> .",
+        "<http://ex.org/s> <http://ex.org/p> \"\\uD800\" .",
+        "<http://ex.org/s> <http://ex.org/p> \"\\q\" .",
+        "<http://ex.org/s> _:bpred <http://ex.org/o> .",
+    ]
+    for doc in bad_nt {
+        let r: Result<Vec<Triple>, RdfError> = try parse_ntriples(doc)
+        assert r.is_err()
+    }
+}

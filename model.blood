@@ -1,0 +1,373 @@
+/// Core W3C RDF 1.1 & RDF-star data model (`NamedNode`, `BlankNode`, `Literal`,
+/// `QuotedTriple`, `Subject`, `Term`, `GraphName`, `Triple`, `Quad`), W3C vocabulary
+/// constants, and parser configuration options.
+namespace rdf_turtle
+
+/// `rdf:type` (`http://www.w3.org/1999/02/22-rdf-syntax-ns#type`).
+pub const RDF_TYPE: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+/// `rdf:first` (`http://www.w3.org/1999/02/22-rdf-syntax-ns#first`).
+pub const RDF_FIRST: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first"
+/// `rdf:rest` (`http://www.w3.org/1999/02/22-rdf-syntax-ns#rest`).
+pub const RDF_REST: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest"
+/// `rdf:nil` (`http://www.w3.org/1999/02/22-rdf-syntax-ns#nil`).
+pub const RDF_NIL: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil"
+/// `rdf:langString` (`http://www.w3.org/1999/02/22-rdf-syntax-ns#langString`).
+pub const RDF_LANG_STRING: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"
+
+/// `xsd:string` (`http://www.w3.org/2001/XMLSchema#string`).
+pub const XSD_STRING: str = "http://www.w3.org/2001/XMLSchema#string"
+/// `xsd:boolean` (`http://www.w3.org/2001/XMLSchema#boolean`).
+pub const XSD_BOOLEAN: str = "http://www.w3.org/2001/XMLSchema#boolean"
+/// `xsd:integer` (`http://www.w3.org/2001/XMLSchema#integer`).
+pub const XSD_INTEGER: str = "http://www.w3.org/2001/XMLSchema#integer"
+/// `xsd:decimal` (`http://www.w3.org/2001/XMLSchema#decimal`).
+pub const XSD_DECIMAL: str = "http://www.w3.org/2001/XMLSchema#decimal"
+/// `xsd:double` (`http://www.w3.org/2001/XMLSchema#double`).
+pub const XSD_DOUBLE: str = "http://www.w3.org/2001/XMLSchema#double"
+
+/// Default maximum nesting depth for blank node property lists, collections, and RDF-star quoted triples.
+pub const MAX_DEPTH: u64 = 128u64
+
+/// An RDF IRI (`NamedNode`).
+@derive(Eq, Show)
+pub struct NamedNode {
+    pub iri: str,
+}
+
+/// Validate `iri` as an absolute RFC 3986 / RFC 3987 IRI and construct a `NamedNode`.
+pub fn NamedNode.new(iri: str) -> NamedNode fails { RdfError } {
+    validate_iri(iri)?
+    NamedNode { iri: iri.clone() }
+}
+
+/// Construct a `NamedNode` without re-validating `iri`.
+@inline
+pub fn NamedNode.new_unchecked(move iri: str) -> NamedNode {
+    NamedNode { iri }
+}
+
+/// Borrow the IRI string.
+@inline
+pub fn NamedNode.as_str(n: NamedNode) -> view str from { n } {
+    n.iri
+}
+
+/// An RDF blank node (`_:id`), storing the label without the leading `_:`.
+@derive(Eq, Show)
+pub struct BlankNode {
+    pub id: str,
+}
+
+/// Validate `id` against W3C `BLANK_NODE_LABEL` syntax and construct a `BlankNode`.
+pub fn BlankNode.new(id: str) -> BlankNode fails { RdfError } {
+    validate_blank_node_id(id)?
+    BlankNode { id: id.clone() }
+}
+
+/// Construct a `BlankNode` without re-validating `id`.
+@inline
+pub fn BlankNode.new_unchecked(move id: str) -> BlankNode {
+    BlankNode { id }
+}
+
+/// Borrow the blank node label (without `_:`).
+@inline
+pub fn BlankNode.as_str(b: BlankNode) -> view str from { b } {
+    b.id
+}
+
+/// Discriminator for an RDF 1.1 literal's datatype or language tag.
+/// Common XSD built-in datatypes (`string`, `boolean`, `integer`, `decimal`, `double`)
+/// have dedicated zero-allocation variants, normalized identically to explicit `^^<xsd:...>` IRIs.
+@derive(Eq, Show)
+pub enum LiteralKind {
+    /// Simple literal with implicit datatype `xsd:string`.
+    Simple,
+    /// Boolean literal (`xsd:boolean`).
+    Boolean,
+    /// Integer literal (`xsd:integer`).
+    Integer,
+    /// Decimal literal (`xsd:decimal`).
+    Decimal,
+    /// Double literal (`xsd:double`).
+    Double,
+    /// Language-tagged string with implicit datatype `rdf:langString` and lowercase BCP-47 `lang`.
+    Lang { pub lang: str },
+    /// Explicitly typed literal with a non-built-in `datatype` IRI.
+    Typed { pub datatype: str },
+}
+
+/// An RDF 1.1 literal (`value` + `datatype` or lowercase BCP-47 `lang` tag).
+@derive(Eq, Show)
+pub struct Literal {
+    pub value: str,
+    pub kind: LiteralKind,
+}
+
+/// Construct a simple `xsd:string` literal.
+@inline
+pub fn Literal.simple(move value: str) -> Literal {
+    Literal { value, kind: .Simple }
+}
+
+/// Construct a typed literal, validating the datatype IRI and rejecting `rdf:langString`.
+pub fn Literal.typed(move value: str, datatype: str) -> Literal fails { RdfError } {
+    validate_iri(datatype)?
+    if datatype == RDF_LANG_STRING {
+        fail .InvalidLiteralDatatype { at: 0u64 }
+    }
+    if datatype == XSD_STRING { return Literal { value, kind: .Simple } }
+    if datatype == XSD_BOOLEAN { return Literal { value, kind: .Boolean } }
+    if datatype == XSD_INTEGER { return Literal { value, kind: .Integer } }
+    if datatype == XSD_DECIMAL { return Literal { value, kind: .Decimal } }
+    if datatype == XSD_DOUBLE { return Literal { value, kind: .Double } }
+    Literal { value, kind: .Typed { datatype: datatype.clone() } }
+}
+
+/// Construct a typed literal without re-validating `datatype` (normalizing built-in XSD datatypes).
+@inline
+pub fn Literal.typed_unchecked(move value: str, move datatype: str) -> Literal {
+    if datatype == XSD_STRING { return Literal { value, kind: .Simple } }
+    if datatype == XSD_BOOLEAN { return Literal { value, kind: .Boolean } }
+    if datatype == XSD_INTEGER { return Literal { value, kind: .Integer } }
+    if datatype == XSD_DECIMAL { return Literal { value, kind: .Decimal } }
+    if datatype == XSD_DOUBLE { return Literal { value, kind: .Double } }
+    Literal { value, kind: .Typed { datatype } }
+}
+
+/// Construct a zero-allocation `xsd:boolean` literal.
+@inline
+pub fn Literal.boolean(move value: str) -> Literal {
+    Literal { value, kind: .Boolean }
+}
+
+/// Construct a zero-allocation `xsd:integer` literal.
+@inline
+pub fn Literal.integer(move value: str) -> Literal {
+    Literal { value, kind: .Integer }
+}
+
+/// Construct a zero-allocation `xsd:decimal` literal.
+@inline
+pub fn Literal.decimal(move value: str) -> Literal {
+    Literal { value, kind: .Decimal }
+}
+
+/// Construct a zero-allocation `xsd:double` literal.
+@inline
+pub fn Literal.double(move value: str) -> Literal {
+    Literal { value, kind: .Double }
+}
+
+/// Construct a language-tagged literal (`rdf:langString`), validating and lowercasing `lang`.
+pub fn Literal.lang(move value: str, lang: str) -> Literal fails { RdfError } {
+    let norm: str = normalize_language_tag(lang, 0u64)?
+    Literal { value, kind: .Lang { lang: norm } }
+}
+
+/// Construct a language-tagged literal with an already-validated lowercase `lang`.
+@inline
+pub fn Literal.lang_unchecked(move value: str, move lang: str) -> Literal {
+    Literal { value, kind: .Lang { lang } }
+}
+
+/// Borrow the literal's lexical value.
+@inline
+pub fn Literal.value_view(lit: Literal) -> view str from { lit } {
+    lit.value
+}
+
+/// Borrow the literal's lowercase BCP-47 language tag, if language-tagged.
+@inline
+pub fn Literal.language(lit: Literal) -> Option<view str> from { lit } {
+    match lit.kind {
+        .Lang { lang } => .Some(lang),
+        _ => .None,
+    }
+}
+
+/// Borrow the literal's RDF 1.1 datatype IRI (`xsd:string` for simple literals,
+/// `rdf:langString` for language-tagged literals, or the explicit datatype IRI).
+@inline
+pub fn Literal.datatype(lit: Literal) -> view str from { lit } {
+    match lit.kind {
+        .Simple => "http://www.w3.org/2001/XMLSchema#string",
+        .Boolean => "http://www.w3.org/2001/XMLSchema#boolean",
+        .Integer => "http://www.w3.org/2001/XMLSchema#integer",
+        .Decimal => "http://www.w3.org/2001/XMLSchema#decimal",
+        .Double => "http://www.w3.org/2001/XMLSchema#double",
+        .Lang { .. } => "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString",
+        .Typed { datatype } => datatype[0u64..datatype.len()],
+    }
+}
+
+/// True if this literal is a simple `xsd:string` literal.
+@inline
+pub fn Literal.is_simple(lit: Literal) -> bool {
+    lit.kind is .Simple
+}
+
+/// An RDF-star quoted triple (`<< subject predicate object >>`).
+@derive(Eq, Show)
+pub struct QuotedTriple {
+    pub subject: Subject,
+    pub predicate: NamedNode,
+    pub object: Term,
+}
+
+/// Subject of an RDF triple or quad (`NamedNode`, `BlankNode`, or RDF-star `QuotedTriple`).
+@derive(Eq, Show)
+pub enum Subject {
+    Named(NamedNode),
+    Blank(BlankNode),
+    Quoted(std.Box<QuotedTriple>),
+}
+
+/// Construct a `Subject.Named` from an already-validated IRI.
+@inline
+pub fn Subject.named_unchecked(move iri: str) -> Subject {
+    .Named(NamedNode.new_unchecked(move iri))
+}
+
+/// Construct a `Subject.Blank` from an already-validated label.
+@inline
+pub fn Subject.blank_unchecked(move id: str) -> Subject {
+    .Blank(BlankNode.new_unchecked(move id))
+}
+
+/// Construct a `Subject.Quoted` from a `QuotedTriple`.
+@inline
+pub fn Subject.quoted(move qt: QuotedTriple) -> Subject {
+    .Quoted(std.Box.new(move qt))
+}
+
+/// Object (or general RDF term): `NamedNode`, `BlankNode`, `Literal`, or RDF-star `QuotedTriple`.
+@derive(Eq, Show)
+pub enum Term {
+    Named(NamedNode),
+    Blank(BlankNode),
+    Literal(Literal),
+    Quoted(std.Box<QuotedTriple>),
+}
+
+/// Construct a `Term.Named` from an already-validated IRI.
+@inline
+pub fn Term.named_unchecked(move iri: str) -> Term {
+    .Named(NamedNode.new_unchecked(move iri))
+}
+
+/// Construct a `Term.Blank` from an already-validated label.
+@inline
+pub fn Term.blank_unchecked(move id: str) -> Term {
+    .Blank(BlankNode.new_unchecked(move id))
+}
+
+/// Construct a `Term.Literal`.
+@inline
+pub fn Term.literal(move lit: Literal) -> Term {
+    .Literal(move lit)
+}
+
+/// Construct a `Term.Quoted` from a `QuotedTriple`.
+@inline
+pub fn Term.quoted(move qt: QuotedTriple) -> Term {
+    .Quoted(std.Box.new(move qt))
+}
+
+/// Convert a `Subject` into a `Term`.
+@inline
+pub fn Subject.into_term(move s: Subject) -> Term {
+    match move s {
+        .Named(n) => .Named(move n),
+        .Blank(b) => .Blank(move b),
+        .Quoted(q) => .Quoted(move q),
+    }
+}
+
+/// Graph name of an RDF Quad (`DefaultGraph`, `NamedNode`, or `BlankNode`).
+@derive(Eq, Show)
+pub enum GraphName {
+    DefaultGraph,
+    Named(NamedNode),
+    Blank(BlankNode),
+}
+
+/// An RDF triple `(subject, predicate, object)`.
+@derive(Eq, Show)
+pub struct Triple {
+    pub subject: Subject,
+    pub predicate: NamedNode,
+    pub object: Term,
+}
+
+/// Construct a `Triple`.
+@inline
+pub fn Triple.new(move subject: Subject, move predicate: NamedNode, move object: Term) -> Triple {
+    Triple { subject, predicate, object }
+}
+
+/// An RDF quad `(subject, predicate, object, graph)`.
+@derive(Eq, Show)
+pub struct Quad {
+    pub subject: Subject,
+    pub predicate: NamedNode,
+    pub object: Term,
+    pub graph: GraphName,
+}
+
+/// Construct a `Quad`.
+@inline
+pub fn Quad.new(
+    move subject: Subject,
+    move predicate: NamedNode,
+    move object: Term,
+    move graph: GraphName,
+) -> Quad {
+    Quad { subject, predicate, object, graph }
+}
+
+/// Parser options shared across N-Triples, N-Quads, Turtle, and TriG parsers.
+@derive(Eq, Show)
+pub struct ParseOptions {
+    /// Initial `@base` IRI used to resolve relative IRIs before any in-document `@base`/`BASE`.
+    pub base_iri: Option<str> = .None,
+    /// Enable RDF-star quoted triple syntax (`<< s p o >>`) in subject and object positions.
+    pub rdf_star: bool = false,
+    /// Lenient mode: relaxes strict datatype (`rdf:langString`) and language tag checks.
+    pub lenient: bool = false,
+    /// Maximum nesting depth for blank node property lists, collections, and quoted triples.
+    pub max_depth: u64 = MAX_DEPTH,
+}
+
+/// Default strict W3C RDF 1.1 parser options (`rdf_star: false`, `lenient: false`, `max_depth: 128`).
+@inline
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions {
+        base_iri: .None,
+        rdf_star: false,
+        lenient: false,
+        max_depth: MAX_DEPTH,
+    }
+}
+
+/// Strict parser options initialized with `base_iri`.
+@inline
+pub fn ParseOptions.with_base_iri(move base: str) -> ParseOptions {
+    ParseOptions {
+        base_iri: .Some(move base),
+        rdf_star: false,
+        lenient: false,
+        max_depth: MAX_DEPTH,
+    }
+}
+
+/// Strict parser options with RDF-star quoted triples enabled.
+@inline
+pub fn ParseOptions.with_rdf_star() -> ParseOptions {
+    ParseOptions {
+        base_iri: .None,
+        rdf_star: true,
+        lenient: false,
+        max_depth: MAX_DEPTH,
+    }
+}

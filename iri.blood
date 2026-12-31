@@ -1,0 +1,549 @@
+/// Strict RFC 3986 / RFC 3987 IRI validator and RFC 3986 §5.2 relative IRI resolver.
+/// Operates directly on `[u8]` slices with zero intermediate heap allocations for component spans.
+namespace rdf_turtle
+
+/// Parsed byte-offset spans of an IRI or IRI reference.
+@derive(Eq, Show)
+pub struct ParsedIri {
+    pub has_scheme: bool,
+    pub scheme_end: u64,
+    pub has_authority: bool,
+    pub auth_start: u64,
+    pub auth_end: u64,
+    pub path_start: u64,
+    pub path_end: u64,
+    pub has_query: bool,
+    pub query_start: u64,
+    pub query_end: u64,
+    pub has_fragment: bool,
+    pub frag_start: u64,
+    pub len: u64,
+    pub base_has_dot_segments: bool,
+    pub base_last_slash: u64,
+    pub base_has_slash: bool,
+}
+
+/// Validate a `%HH` percent-encoded sequence at `bytes[i] == '%'`. Returns `i + 3`.
+@inline
+priv fn check_pct(bytes: [u8], i: u64, err_at: u64) -> u64 fails { RdfError } {
+    if i + 2u64 >= bytes.len() {
+        fail .InvalidIri { at: err_at + i, reason: "truncated percent-encoding" }
+    }
+    if LUT_HEX[bytes[i + 1u64].to_u64()] == 255u8 || LUT_HEX[bytes[i + 2u64].to_u64()] == 255u8 {
+        fail .InvalidIri { at: err_at + i, reason: "invalid hex digit in percent-encoding" }
+    }
+    i + 3u64
+}
+
+/// Validate authority bytes `bytes[start..end]` (userinfo, IP-literal / host, optional `:port`).
+priv fn validate_authority(bytes: [u8], start: u64, end: u64, err_at: u64) fails { RdfError } {
+    // Locate optional '@' separating userinfo from host[:port]
+    let host_start: u64 = start
+    let i: u64 = start
+    let seen_at: bool = false
+    while i < end {
+        let b: u8 = bytes[i]
+        if b == 64u8 {
+            if seen_at {
+                fail .InvalidIri { at: err_at + i, reason: "duplicate '@' in IRI authority" }
+            }
+            seen_at = true
+            host_start = i + 1u64
+            i += 1u64
+        } else if b == 37u8 {
+            i = check_pct(bytes, i, err_at)?
+        } else if b == 91u8 || b == 93u8 {
+            if !seen_at && i == start {
+                // Could be IP-literal without userinfo; break to host validation unless '@' appears later
+                let at_pos: u64 = std.bytes.find_byte(bytes, i, end, 64u8)
+                if at_pos < end {
+                    fail .InvalidIri { at: err_at + i, reason: "bracket not allowed in IRI userinfo" }
+                }
+                break
+            }
+            break
+        } else if b < 128u8 {
+            if LUT_IRI_CLASS[b.to_u64()] == 1u8 {
+                fail .InvalidIri { at: err_at + i, reason: "forbidden ASCII character in IRI authority" }
+            }
+            i += 1u64
+        } else {
+            let (cp, w) = decode_utf8(bytes, i)?
+            if !is_valid_iri_non_ascii(cp) {
+                fail .InvalidIri { at: err_at + i, reason: "forbidden Unicode scalar in IRI authority" }
+            }
+            i += w
+        }
+    }
+
+    // Validate host[:port] starting at host_start
+    let h: u64 = host_start
+    if h < end && bytes[h] == 91u8 {
+        // IP-literal: '[' ... ']' (':' digits)?
+        h += 1u64
+        let close: u64 = std.bytes.find_byte(bytes, h, end, 93u8)
+        if close >= end || close == h {
+            fail .InvalidIri { at: err_at + host_start, reason: "unclosed or empty IP-literal in IRI host" }
+        }
+        let k: u64 = h
+        while k < close {
+            let cb: u8 = bytes[k]
+            if cb >= 128u8 || LUT_IRI_CLASS[cb.to_u64()] == 1u8 || cb == 91u8 || cb == 64u8 {
+                fail .InvalidIri { at: err_at + k, reason: "invalid character in IP-literal" }
+            }
+            k += 1u64
+        }
+        let after: u64 = close + 1u64
+        if after < end {
+            if bytes[after] != 58u8 {
+                fail .InvalidIri { at: err_at + after, reason: "unexpected character after IP-literal" }
+            }
+            let p: u64 = after + 1u64
+            while p < end {
+                if !is_ascii_digit(bytes[p]) {
+                    fail .InvalidIri { at: err_at + p, reason: "non-digit in IRI port" }
+                }
+                p += 1u64
+            }
+        }
+        return
+    }
+
+    // Regular host + optional ':port'
+    let in_port: bool = false
+    while h < end {
+        let b: u8 = bytes[h]
+        if in_port {
+            if !is_ascii_digit(b) {
+                fail .InvalidIri { at: err_at + h, reason: "non-digit in IRI port" }
+            }
+            h += 1u64
+        } else if b == 58u8 {
+            in_port = true
+            h += 1u64
+        } else if b == 64u8 || b == 91u8 || b == 93u8 {
+            fail .InvalidIri { at: err_at + h, reason: "forbidden character in IRI host" }
+        } else if b == 37u8 {
+            h = check_pct(bytes, h, err_at)?
+        } else if b < 128u8 {
+            if LUT_IRI_CLASS[b.to_u64()] == 1u8 {
+                fail .InvalidIri { at: err_at + h, reason: "forbidden ASCII character in IRI host" }
+            }
+            h += 1u64
+        } else {
+            let (cp, w) = decode_utf8(bytes, h)?
+            if !is_valid_iri_non_ascii(cp) {
+                fail .InvalidIri { at: err_at + h, reason: "forbidden Unicode scalar in IRI host" }
+            }
+            h += w
+        }
+    }
+}
+
+/// Check if a path slice contains any `.` or `..` dot segments.
+priv fn path_has_dot_segments(bytes: [u8], start: u64, end: u64) -> bool {
+    let i: u64 = start
+    while i < end {
+        let dot: u64 = std.bytes.find_byte(bytes, i, end, 46u8)
+        if dot >= end {
+            return false
+        }
+        let at_seg_start: bool = dot == start || bytes[dot - 1u64] == 47u8
+        if at_seg_start {
+            let next: u64 = dot + 1u64
+            if next == end || bytes[next] == 47u8 {
+                return true
+            }
+            if bytes[next] == 46u8 && (next + 1u64 == end || bytes[next + 1u64] == 47u8) {
+                return true
+            }
+        }
+        i = dot + 1u64
+    }
+    false
+}
+
+/// Parse and strictly validate an IRI or IRI reference per RFC 3986 / RFC 3987.
+pub fn parse_iri_ref_bytes(bytes: [u8], err_at: u64, require_absolute: bool) -> ParsedIri fails { RdfError } {
+    let n: u64 = bytes.len()
+    let has_scheme: bool = false
+    let scheme_end: u64 = 0u64
+    let pos: u64 = 0u64
+
+    // 1. Optional scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"
+    if n > 0u64 && is_ascii_alpha(bytes[0u64]) {
+        let s: u64 = 1u64
+        while s < n && is_scheme_cont(bytes[s]) {
+            s += 1u64
+        }
+        if s < n && bytes[s] == 58u8 {
+            has_scheme = true
+            scheme_end = s
+            pos = s + 1u64
+        }
+    }
+    if require_absolute && !has_scheme {
+        fail .InvalidIri { at: err_at, reason: "IRI must have a valid scheme" }
+    }
+
+    // 2. Optional authority: "//" authority
+    let has_authority: bool = false
+    let auth_start: u64 = pos
+    let auth_end: u64 = pos
+    if pos + 1u64 < n && bytes[pos] == 47u8 && bytes[pos + 1u64] == 47u8 {
+        has_authority = true
+        pos += 2u64
+        auth_start = pos
+        let a_end: u64 = std.bytes.find_byte3(bytes, pos, n, 47u8, 63u8, 35u8)
+        validate_authority(bytes, auth_start, a_end, err_at)?
+        auth_end = a_end
+        pos = a_end
+    }
+
+    // 3. Path: scan up to '?', '#', or end
+    let path_start: u64 = pos
+    let last_slash: u64 = 0u64
+    let has_slash: bool = false
+    let seen_slash_in_path: bool = false
+    while pos < n {
+        let b: u8 = bytes[pos]
+        if b == 63u8 || b == 35u8 {
+            break
+        }
+        if b == 47u8 {
+            last_slash = pos
+            has_slash = true
+            seen_slash_in_path = true
+            pos += 1u64
+        } else if b == 37u8 {
+            pos = check_pct(bytes, pos, err_at)?
+        } else if b == 91u8 || b == 93u8 {
+            fail .InvalidIri { at: err_at + pos, reason: "bracket not allowed in IRI path" }
+        } else if b == 58u8 && !has_scheme && !has_authority && !seen_slash_in_path {
+            fail .InvalidIri { at: err_at + pos, reason: "colon not allowed in first segment of relative path" }
+        } else if b < 128u8 {
+            if LUT_IRI_CLASS[b.to_u64()] == 1u8 {
+                fail .InvalidIri { at: err_at + pos, reason: "forbidden ASCII character in IRI path" }
+            }
+            pos += 1u64
+        } else {
+            let (cp, w) = decode_utf8(bytes, pos)?
+            if !is_valid_iri_non_ascii(cp) {
+                fail .InvalidIri { at: err_at + pos, reason: "forbidden Unicode scalar in IRI path" }
+            }
+            pos += w
+        }
+    }
+    let path_end: u64 = pos
+
+    // 4. Optional query: "?" ... up to '#' or end
+    let has_query: bool = false
+    let query_start: u64 = pos
+    let query_end: u64 = pos
+    if pos < n && bytes[pos] == 63u8 {
+        has_query = true
+        pos += 1u64
+        query_start = pos
+        while pos < n {
+            let b: u8 = bytes[pos]
+            if b == 35u8 {
+                break
+            }
+            if b == 37u8 {
+                pos = check_pct(bytes, pos, err_at)?
+            } else if b == 91u8 || b == 93u8 {
+                fail .InvalidIri { at: err_at + pos, reason: "bracket not allowed in IRI query" }
+            } else if b < 128u8 {
+                if LUT_IRI_CLASS[b.to_u64()] == 1u8 {
+                    fail .InvalidIri { at: err_at + pos, reason: "forbidden ASCII character in IRI query" }
+                }
+                pos += 1u64
+            } else {
+                let (cp, w) = decode_utf8(bytes, pos)?
+                if !is_valid_iri_non_ascii(cp) {
+                    fail .InvalidIri { at: err_at + pos, reason: "forbidden Unicode scalar in IRI query" }
+                }
+                pos += w
+            }
+        }
+        query_end = pos
+    }
+
+    // 5. Optional fragment: "#" ... up to end
+    let has_fragment: bool = false
+    let frag_start: u64 = pos
+    if pos < n && bytes[pos] == 35u8 {
+        has_fragment = true
+        pos += 1u64
+        frag_start = pos
+        while pos < n {
+            let b: u8 = bytes[pos]
+            if b == 35u8 {
+                fail .InvalidIri { at: err_at + pos, reason: "duplicate '#' in IRI fragment" }
+            }
+            if b == 37u8 {
+                pos = check_pct(bytes, pos, err_at)?
+            } else if b == 91u8 || b == 93u8 {
+                fail .InvalidIri { at: err_at + pos, reason: "bracket not allowed in IRI fragment" }
+            } else if b < 128u8 {
+                if LUT_IRI_CLASS[b.to_u64()] == 1u8 {
+                    fail .InvalidIri { at: err_at + pos, reason: "forbidden ASCII character in IRI fragment" }
+                }
+                pos += 1u64
+            } else {
+                let (cp, w) = decode_utf8(bytes, pos)?
+                if !is_valid_iri_non_ascii(cp) {
+                    fail .InvalidIri { at: err_at + pos, reason: "forbidden Unicode scalar in IRI fragment" }
+                }
+                pos += w
+            }
+        }
+    }
+
+    let dots: bool = if has_scheme {
+        path_has_dot_segments(bytes, path_start, path_end)
+    } else {
+        false
+    }
+
+    ParsedIri {
+        has_scheme,
+        scheme_end,
+        has_authority,
+        auth_start,
+        auth_end,
+        path_start,
+        path_end,
+        has_query,
+        query_start,
+        query_end,
+        has_fragment,
+        frag_start,
+        len: n,
+        base_has_dot_segments: dots,
+        base_last_slash: last_slash,
+        base_has_slash: has_slash,
+    }
+}
+
+/// Strictly validate an absolute RFC 3986 / RFC 3987 IRI.
+pub fn validate_iri(iri: str) fails { RdfError } {
+    let _ = parse_iri_ref_bytes(iri, 0u64, true)?
+}
+
+/// Strictly validate an IRI or relative IRI reference per RFC 3986 / RFC 3987.
+pub fn validate_iri_ref(iri_ref: str) fails { RdfError } {
+    let _ = parse_iri_ref_bytes(iri_ref, 0u64, false)?
+}
+
+/// Append a validated UTF-8 byte slice to `out`.
+@inline
+priv fn push_validated_bytes(mut out: std.text.Builder, slice: [u8]) fails { RdfError } {
+    if slice.len() > 0u64 {
+        try {
+            out.push_utf8(slice)?
+        } catch {
+            _ => fail .InvalidUtf8 { at: 0u64 },
+        }
+    }
+}
+
+/// Truncate the last segment (and its preceding `'/'`, if any) from `out` back to `path_out_start`.
+priv fn pop_last_segment(mut out: std.text.Builder, path_out_start: u64) {
+    let cur: u64 = out.len()
+    while cur > path_out_start {
+        cur -= 1u64
+        if out.byte(cur) == 47u8 {
+            out.truncate(cur)
+            return
+        }
+    }
+    out.truncate(path_out_start)
+}
+
+/// RFC 3986 §5.2.4 `remove_dot_segments` writing directly into `out`.
+priv fn remove_dot_segments_into(path: [u8], mut out: std.text.Builder) fails { RdfError } {
+    let path_out_start: u64 = out.len()
+    let n: u64 = path.len()
+    let i: u64 = 0u64
+    while i < n {
+        let rem: u64 = n - i
+        let b0: u8 = path[i]
+        // Rule A: "../" or "./"
+        if b0 == 46u8 {
+            if rem >= 2u64 && path[i + 1u64] == 47u8 {
+                i += 2u64
+                continue
+            }
+            if rem >= 3u64 && path[i + 1u64] == 46u8 && path[i + 2u64] == 47u8 {
+                i += 3u64
+                continue
+            }
+            // Rule D: sole "." or ".."
+            if rem == 1u64 || (rem == 2u64 && path[i + 1u64] == 46u8) {
+                i = n
+                break
+            }
+        }
+        // Rule B & C: "/./", "/.", "/../", "/.."
+        if b0 == 47u8 && rem >= 2u64 && path[i + 1u64] == 46u8 {
+            if rem == 2u64 {
+                // "/." -> replace with "/" and emit
+                out.push_byte(47u8)
+                i = n
+                break
+            }
+            let b2: u8 = path[i + 2u64]
+            if b2 == 47u8 {
+                // "/./" -> replace with "/"
+                i += 2u64
+                continue
+            }
+            if b2 == 46u8 {
+                if rem == 3u64 {
+                    // "/.." -> pop last segment, replace with "/" and emit
+                    pop_last_segment(mut out, path_out_start)
+                    out.push_byte(47u8)
+                    i = n
+                    break
+                }
+                if path[i + 3u64] == 47u8 {
+                    // "/../" -> pop last segment, replace with "/"
+                    pop_last_segment(mut out, path_out_start)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        // Rule E: move first path segment (including initial '/' if any) to output
+        let seg_start: u64 = i
+        if b0 == 47u8 {
+            i += 1u64
+        }
+        let next_slash: u64 = std.bytes.find_byte(path, i, n, 47u8)
+        i = next_slash
+        push_validated_bytes(mut out, path[seg_start..i])?
+    }
+}
+
+/// Resolve an already-parsed IRI reference `(rel, rp)` against parsed absolute `(base, bp)`
+/// following RFC 3986 §5.2, writing the resolved IRI into `out` (after clearing `out`).
+pub fn resolve_parsed_iri_into(
+    base: [u8],
+    bp: ParsedIri,
+    rel: [u8],
+    rp: ParsedIri,
+    mut out: std.text.Builder,
+) fails { RdfError } {
+    out.clear()
+    let rel_path_len: u64 = rp.path_end - rp.path_start
+
+    if rp.has_scheme {
+        // T.scheme = R.scheme; T.authority = R.authority; T.path = remove_dot_segments(R.path)
+        if !path_has_dot_segments(rel, rp.path_start, rp.path_end) {
+            push_validated_bytes(mut out, rel)?
+            return
+        }
+        push_validated_bytes(mut out, rel[0u64..rp.path_start])?
+        remove_dot_segments_into(rel[rp.path_start..rp.path_end], mut out)?
+        if rp.has_query {
+            out.push_byte(63u8)
+            push_validated_bytes(mut out, rel[rp.query_start..rp.query_end])?
+        }
+        if rp.has_fragment {
+            out.push_byte(35u8)
+            push_validated_bytes(mut out, rel[rp.frag_start..rp.len])?
+        }
+        return
+    }
+
+    // T.scheme = Base.scheme
+    push_validated_bytes(mut out, base[0u64..(bp.scheme_end + 1u64)])?
+
+    if rp.has_authority {
+        out.push_str("//")
+        push_validated_bytes(mut out, rel[rp.auth_start..rp.auth_end])?
+        if path_has_dot_segments(rel, rp.path_start, rp.path_end) {
+            remove_dot_segments_into(rel[rp.path_start..rp.path_end], mut out)?
+        } else {
+            push_validated_bytes(mut out, rel[rp.path_start..rp.path_end])?
+        }
+        if rp.has_query {
+            out.push_byte(63u8)
+            push_validated_bytes(mut out, rel[rp.query_start..rp.query_end])?
+        }
+    } else {
+        // T.authority = Base.authority
+        if bp.has_authority {
+            out.push_str("//")
+            push_validated_bytes(mut out, base[bp.auth_start..bp.auth_end])?
+        }
+        if rel_path_len == 0u64 {
+            // T.path = Base.path
+            push_validated_bytes(mut out, base[bp.path_start..bp.path_end])?
+            if rp.has_query {
+                out.push_byte(63u8)
+                push_validated_bytes(mut out, rel[rp.query_start..rp.query_end])?
+            } else if bp.has_query {
+                out.push_byte(63u8)
+                push_validated_bytes(mut out, base[bp.query_start..bp.query_end])?
+            }
+        } else {
+            if rel[rp.path_start] == 47u8 {
+                if path_has_dot_segments(rel, rp.path_start, rp.path_end) {
+                    remove_dot_segments_into(rel[rp.path_start..rp.path_end], mut out)?
+                } else {
+                    push_validated_bytes(mut out, rel[rp.path_start..rp.path_end])?
+                }
+            } else {
+                // Fast path: neither base dir nor rel path contains dot segments
+                let rel_dots: bool = path_has_dot_segments(rel, rp.path_start, rp.path_end)
+                if !bp.base_has_dot_segments && !rel_dots {
+                    if bp.has_authority && bp.path_start == bp.path_end {
+                        out.push_byte(47u8)
+                    } else if bp.base_has_slash {
+                        push_validated_bytes(mut out, base[bp.path_start..(bp.base_last_slash + 1u64)])?
+                    }
+                    push_validated_bytes(mut out, rel[rp.path_start..rp.path_end])?
+                } else {
+                    // RFC 3986 §5.2.3 merge + §5.2.4 remove_dot_segments
+                    let base_prefix_len: u64 = if bp.has_authority && bp.path_start == bp.path_end {
+                        1u64
+                    } else if bp.base_has_slash {
+                        (bp.base_last_slash + 1u64) - bp.path_start
+                    } else {
+                        0u64
+                    }
+                    let merged: std.text.Builder = std.text.Builder.with_capacity(base_prefix_len + rel_path_len)
+                    if bp.has_authority && bp.path_start == bp.path_end {
+                        merged.push_byte(47u8)
+                    } else if bp.base_has_slash {
+                        push_validated_bytes(mut merged, base[bp.path_start..(bp.base_last_slash + 1u64)])?
+                    }
+                    push_validated_bytes(mut merged, rel[rp.path_start..rp.path_end])?
+                    remove_dot_segments_into(merged.view_of(), mut out)?
+                }
+            }
+            if rp.has_query {
+                out.push_byte(63u8)
+                push_validated_bytes(mut out, rel[rp.query_start..rp.query_end])?
+            }
+        }
+    }
+
+    if rp.has_fragment {
+        out.push_byte(35u8)
+        push_validated_bytes(mut out, rel[rp.frag_start..rp.len])?
+    }
+}
+
+/// Resolve a relative (or absolute) IRI reference `rel` against absolute `base` per RFC 3986 §5.2.
+pub fn resolve_iri(base: str, rel: str) -> str fails { RdfError } {
+    let base_bytes: [u8] = base
+    let rel_bytes: [u8] = rel
+    let bp: ParsedIri = parse_iri_ref_bytes(base_bytes, 0u64, true)?
+    let rp: ParsedIri = parse_iri_ref_bytes(rel_bytes, 0u64, false)?
+    let out: std.text.Builder = std.text.Builder.with_capacity(base_bytes.len() + rel_bytes.len() + 1u64)
+    resolve_parsed_iri_into(base_bytes, bp, rel_bytes, rp, mut out)?
+    out.finish()
+}

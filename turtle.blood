@@ -1,0 +1,1403 @@
+/// High-performance direct W3C RDF 1.1 Turtle & TriG parser (with optional RDF-star quoted triples).
+/// Uses SIMD byte scanning, 256-byte ASCII LUTs, zero-allocation small-table + SipHash prefix map,
+/// reusable `std.text.Builder` scratch buffers, and a flat iterative nesting stack matching `oxttl`'s
+/// exact triple emission order while borrowing subject/predicate across `;` and `,` lists with zero clones.
+namespace rdf_turtle
+
+/// Stored prefix binding with precomputed authority-validation flag.
+priv struct PrefixEntry {
+    pub name: Vec<u8>,
+    pub iri: str,
+    pub needs_auth_check: bool,
+}
+
+/// Hybrid prefix table: linear scan with length/first-byte filter for `<= 16` prefixes,
+/// automatically upgrading to `std.SecureMap` (SipHash-1-3) for `> 16` prefixes.
+priv struct PrefixMap {
+    pub entries: Vec<PrefixEntry>,
+    pub use_map: bool,
+    pub index: std.SecureMap<Vec<u8>, u64>,
+}
+
+priv fn make_prefix_map() -> PrefixMap {
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([
+        0x72u8, 0x64u8, 0x66u8, 0x5fu8, 0x74u8, 0x75u8, 0x72u8, 0x74u8,
+        0x6cu8, 0x65u8, 0x5fu8, 0x31u8, 0x30u8, 0x33u8, 0x21u8, 0x5au8,
+    ])
+    PrefixMap {
+        entries: Vec.with_capacity<PrefixEntry>(16u64),
+        use_map: false,
+        index: std.SecureMap.with_key<Vec<u8>, u64>(key),
+    }
+}
+
+priv fn PrefixMap.lookup_idx(m: PrefixMap, key: [u8]) -> Option<u64> {
+    if m.use_map {
+        let .Some(slot) = m.index.index_of_slice_opt(key) else {
+            return .None
+        }
+        return .Some(m.index.values_view()[slot])
+    }
+    let n: u64 = m.entries.len()
+    let klen: u64 = key.len()
+    let b0: u8 = if klen > 0u64 { key[0u64] } else { 0u8 }
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(ev) = m.entries.get_view(i) else { break }
+        if ev.name.len() == klen {
+            if klen == 0u64 {
+                return .Some(i)
+            }
+            if ev.name[0u64] == b0 && std.bytes.eq(ev.name.view_of(), key) {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn PrefixMap.insert(mut m: PrefixMap, key: [u8], move iri: str, needs_auth_check: bool) {
+    if m.lookup_idx(key) is .Some(idx) {
+        m.entries[idx].iri = move iri
+        m.entries[idx].needs_auth_check = needs_auth_check
+        return
+    }
+    let idx: u64 = m.entries.len()
+    let name_vec: Vec<u8> = Vec.with_capacity<u8>(key.len())
+    let k: u64 = 0u64
+    while k < key.len() {
+        name_vec.push(key[k])
+        k += 1u64
+    }
+    if m.use_map {
+        let key_copy: Vec<u8> = name_vec.clone()
+        m.index.insert(move key_copy, idx)
+    }
+    m.entries.push(PrefixEntry {
+        name: move name_vec,
+        iri: move iri,
+        needs_auth_check,
+    })
+    if !m.use_map && m.entries.len() > 16u64 {
+        m.use_map = true
+        let j: u64 = 0u64
+        let total: u64 = m.entries.len()
+        while j < total {
+            let kc: Vec<u8> = m.entries[j].name.clone()
+            m.index.insert(move kc, j)
+            j += 1u64
+        }
+    }
+}
+
+/// Predicate slot in the parser stack so built-in `rdf:type` (`a`) and `rdf:first` allocate zero heap strings.
+priv enum PredSlot {
+    RdfType,
+    RdfFirst,
+    Custom(NamedNode),
+}
+
+/// Active nesting frame for `[ ... ]` and `( ... )` constructs.
+@derive(Copy, Eq, Show)
+priv enum NestFrame {
+    ObjBnodeList,
+    ObjCollection,
+    SubjBnodeList,
+    SubjCollection,
+}
+
+/// Parser execution state within a triple statement.
+@derive(Copy, Eq, Show)
+priv enum StmtMode {
+    NeedVerb,
+    NeedObject,
+    AfterObject,
+}
+
+/// Mutable parser state (holds zero slice references; `data: [u8]` is passed as borrow).
+priv struct TurtleState {
+    pub pos: u64,
+    pub has_base: bool,
+    pub base_iri: str,
+    pub base_parsed: ParsedIri,
+    pub prefixes: PrefixMap,
+    pub next_bnode: u64,
+    pub explicit_g_bnodes: Set<str>,
+    pub scratch: std.text.Builder,
+    pub local_buf: std.text.Builder,
+    pub iri_buf: std.text.Builder,
+    pub bnode_buf: std.text.Builder,
+    pub lenient: bool,
+    pub rdf_star: bool,
+    pub max_depth: u64,
+}
+
+priv fn empty_parsed_iri() -> ParsedIri {
+    ParsedIri {
+        has_scheme: false,
+        scheme_end: 0u64,
+        has_authority: false,
+        auth_start: 0u64,
+        auth_end: 0u64,
+        path_start: 0u64,
+        path_end: 0u64,
+        has_query: false,
+        query_start: 0u64,
+        query_end: 0u64,
+        has_fragment: false,
+        frag_start: 0u64,
+        len: 0u64,
+        base_has_dot_segments: false,
+        base_last_slash: 0u64,
+        base_has_slash: false,
+    }
+}
+
+priv fn make_turtle_state(opts: ParseOptions) -> TurtleState fails { RdfError } {
+    let has_base: bool = false
+    let base_iri: str = ""
+    let base_parsed: ParsedIri = empty_parsed_iri()
+    if opts.base_iri is .Some(b) {
+        base_parsed = parse_iri_ref_bytes(b, 0u64, true)?
+        base_iri = b.clone()
+        has_base = true
+    }
+    TurtleState {
+        pos: 0u64,
+        has_base,
+        base_iri,
+        base_parsed,
+        prefixes: make_prefix_map(),
+        next_bnode: 0u64,
+        explicit_g_bnodes: Set.new<str>(),
+        scratch: std.text.Builder.with_capacity(256u64),
+        local_buf: std.text.Builder.with_capacity(128u64),
+        iri_buf: std.text.Builder.with_capacity(256u64),
+        bnode_buf: std.text.Builder.with_capacity(24u64),
+        lenient: opts.lenient,
+        rdf_star: opts.rdf_star,
+        max_depth: opts.max_depth,
+    }
+}
+
+/// Skip Turtle/TriG whitespace (` `, `\t`, `\r`, `\n`) and `# ...` comments using SIMD `find_byte`.
+@inline
+priv fn skip_ws(data: [u8], pos: u64) -> u64 {
+    let n: u64 = data.len()
+    let p: u64 = pos
+    while p < n {
+        let b: u8 = data[p]
+        if LUT_WS[b.to_u64()] != 0u8 {
+            p += 1u64
+        } else if b == 35u8 {
+            p = std.bytes.find_byte(data, p + 1u64, n, 10u8)
+        } else {
+            break
+        }
+    }
+    p
+}
+
+/// Generate a fresh collision-free anonymous blank node (`g0`, `g1`, ... — inline `str`, 0 heap allocs).
+priv fn TurtleState.fresh_bnode(mut st: TurtleState) -> BlankNode {
+    while true {
+        let id_num: u64 = st.next_bnode
+        st.next_bnode += 1u64
+        st.bnode_buf.clear()
+        st.bnode_buf.push_byte(103u8) // 'g'
+        push_u64_dec(mut st.bnode_buf, id_num)
+        let label: str = st.bnode_buf.to_str()
+        if st.explicit_g_bnodes.is_empty() || !st.explicit_g_bnodes.contains(label) {
+            return BlankNode.new_unchecked(move label)
+        }
+    }
+    BlankNode.new_unchecked("g0")
+}
+
+/// Append unsigned decimal digits of `v` into `out` without allocations.
+priv fn push_u64_dec(mut out: std.text.Builder, v: u64) {
+    if v < 10u64 {
+        out.push_byte((48u64 + v).to_u8())
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let cur: u64 = v
+    let count: u64 = 0u64
+    while cur > 0u64 {
+        digits[count] = (48u64 + (cur % 10u64)).to_u8()
+        cur = cur / 10u64
+        count += 1u64
+    }
+    let i: u64 = count
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+/// Record explicit blank node labels that start with `'g'` followed by a digit so `fresh_bnode` never collides.
+@inline
+priv fn TurtleState.note_explicit_bnode(mut st: TurtleState, label: str) {
+    let bytes: [u8] = label
+    if bytes.len() >= 2u64 && bytes[0u64] == 103u8 && is_ascii_digit(bytes[1u64]) {
+        let _ = st.explicit_g_bnodes.insert(label.clone())
+    }
+}
+
+/// Parse `<IRIREF>` at `st.pos`, resolving against active `@base` when relative.
+priv fn TurtleState.parse_iriref(mut st: TurtleState, data: [u8]) -> NamedNode fails { RdfError } {
+    let start: u64 = st.pos
+    if start >= data.len() || data[start] != 60u8 {
+        fail .UnexpectedToken { at: start, expected: "IRIREF '<...>'" }
+    }
+    let (next_pos, used_scratch) = scan_iriref(data, start, mut st.scratch)?
+    st.pos = next_pos
+    let raw: [u8] = if used_scratch {
+        st.scratch.view_of()
+    } else {
+        data[(start + 1u64)..(next_pos - 1u64)]
+    }
+    let rp: ParsedIri = parse_iri_ref_bytes(raw, start, false)?
+    if rp.has_scheme {
+        let s: str = try {
+            std.bytes.to_str(raw)?
+        } catch {
+            _ => fail .InvalidUtf8 { at: start },
+        }
+        return NamedNode.new_unchecked(move s)
+    }
+    if !st.has_base {
+        if st.lenient {
+            let s2: str = try {
+                std.bytes.to_str(raw)?
+            } catch {
+                _ => fail .InvalidUtf8 { at: start },
+            }
+            return NamedNode.new_unchecked(move s2)
+        }
+        fail .RelativeIriWithoutBase { at: start }
+    }
+    resolve_parsed_iri_into(st.base_iri, st.base_parsed, raw, rp, mut st.iri_buf)?
+    NamedNode.new_unchecked(st.iri_buf.to_str())
+}
+
+/// Scan `PN_LOCAL` after `:` starting at `start`.
+/// Returns `(end_pos, used_local_buf, might_be_invalid_iri)`.
+priv fn TurtleState.scan_pn_local(
+    mut st: TurtleState,
+    data: [u8],
+    start: u64,
+) -> (u64, bool, bool) fails { RdfError } {
+    let n: u64 = data.len()
+    if start >= n {
+        return (start, false, false)
+    }
+
+    // Fast ASCII unescaped path
+    let i: u64 = start
+    let seen_colon: bool = false
+    let need_slow: bool = false
+
+    let b0: u8 = data[i]
+    if b0 < 128u8 {
+        if b0 == 92u8 || b0 == 37u8 {
+            need_slow = true
+        } else if (LUT_CHAR[b0.to_u64()] & (F_PN_U | F_DIGIT)) != 0u8 {
+            i += 1u64
+        } else if b0 == 58u8 {
+            seen_colon = true
+            i += 1u64
+        } else {
+            return (start, false, false)
+        }
+    } else {
+        need_slow = true
+    }
+
+    if !need_slow {
+        while i < n {
+            let b: u8 = data[i]
+            if b < 128u8 {
+                if (LUT_CHAR[b.to_u64()] & F_PN_CHAR) != 0u8 || b == 46u8 {
+                    i += 1u64
+                } else if b == 58u8 {
+                    seen_colon = true
+                    i += 1u64
+                } else if b == 92u8 || b == 37u8 {
+                    need_slow = true
+                    break
+                } else {
+                    break
+                }
+            } else {
+                need_slow = true
+                break
+            }
+        }
+    }
+
+    if !need_slow {
+        while i > start && data[i - 1u64] == 46u8 {
+            i -= 1u64
+        }
+        return (i, false, seen_colon)
+    }
+
+    // Slow path: escapes (`\c`), `%HH`, or non-ASCII UTF-8
+    st.local_buf.clear()
+    let might_be_invalid: bool = seen_colon
+    let trailing_dots: u64 = 0u64
+    if i > start {
+        // Count trailing dots in the ASCII prefix we already scanned
+        let d: u64 = i
+        while d > start && data[d - 1u64] == 46u8 {
+            trailing_dots += 1u64
+            d -= 1u64
+        }
+        try {
+            st.local_buf.push_utf8(data[start..i])?
+        } catch {
+            _ => fail .InvalidUtf8 { at: start },
+        }
+    }
+
+    while i < n {
+        let is_first: bool = i == start
+        let b: u8 = data[i]
+        if b == 92u8 {
+            // PN_LOCAL_ESC: '\' + one allowed punctuation char
+            if i + 1u64 >= n {
+                fail .InvalidEscape { at: i }
+            }
+            let a: u8 = data[i + 1u64]
+            if !st.lenient && !is_pn_local_esc(a) {
+                fail .InvalidEscape { at: i }
+            }
+            if a == 47u8 || a == 63u8 || a == 35u8 || a == 64u8 || a == 37u8 {
+                might_be_invalid = true
+            }
+            st.local_buf.push_byte(a)
+            i += 2u64
+            trailing_dots = 0u64
+        } else if b == 37u8 {
+            // PERCENT: '%' HEX HEX
+            if i + 2u64 >= n {
+                fail .InvalidEscape { at: i }
+            }
+            let h1: u8 = data[i + 1u64]
+            let h2: u8 = data[i + 2u64]
+            if LUT_HEX[h1.to_u64()] == 255u8 || LUT_HEX[h2.to_u64()] == 255u8 {
+                fail .InvalidEscape { at: i }
+            }
+            st.local_buf.push_byte(37u8)
+            st.local_buf.push_byte(h1)
+            st.local_buf.push_byte(h2)
+            i += 3u64
+            trailing_dots = 0u64
+        } else if b < 128u8 {
+            if is_first {
+                if (LUT_CHAR[b.to_u64()] & (F_PN_U | F_DIGIT)) != 0u8 {
+                    st.local_buf.push_byte(b)
+                    i += 1u64
+                    trailing_dots = 0u64
+                } else if b == 58u8 {
+                    st.local_buf.push_byte(b)
+                    might_be_invalid = true
+                    i += 1u64
+                    trailing_dots = 0u64
+                } else {
+                    break
+                }
+            } else if (LUT_CHAR[b.to_u64()] & F_PN_CHAR) != 0u8 {
+                st.local_buf.push_byte(b)
+                i += 1u64
+                trailing_dots = 0u64
+            } else if b == 58u8 {
+                st.local_buf.push_byte(b)
+                might_be_invalid = true
+                i += 1u64
+                trailing_dots = 0u64
+            } else if b == 46u8 {
+                st.local_buf.push_byte(46u8)
+                i += 1u64
+                trailing_dots += 1u64
+            } else {
+                break
+            }
+        } else {
+            let (cp, w) = decode_utf8(data, i)?
+            let ok: bool = if is_first { is_pn_chars_u(cp) } else { is_pn_chars(cp) }
+            if !ok {
+                break
+            }
+            if is_pn_base_invalid_iri(cp) {
+                might_be_invalid = true
+            }
+            try {
+                st.local_buf.push_utf8(data[i..(i + w)])?
+            } catch {
+                _ => fail .InvalidUtf8 { at: i },
+            }
+            i += w
+            trailing_dots = 0u64
+        }
+    }
+
+    if trailing_dots > 0u64 {
+        let cur_len: u64 = st.local_buf.len()
+        st.local_buf.truncate(cur_len - trailing_dots)
+        i -= trailing_dots
+    }
+    (i, true, might_be_invalid)
+}
+
+/// Expand `(prefix_bytes, local_bytes)` through `st.prefixes` into a `NamedNode`.
+priv fn TurtleState.resolve_prefixed(
+    mut st: TurtleState,
+    prefix_bytes: [u8],
+    local_bytes: [u8],
+    might_be_invalid: bool,
+    err_at: u64,
+) -> NamedNode fails { RdfError } {
+    let .Some(idx) = st.prefixes.lookup_idx(prefix_bytes) else {
+        let pstr: str = try {
+            std.bytes.to_str(prefix_bytes)?
+        } catch {
+            _ => fail .InvalidUtf8 { at: err_at },
+        }
+        fail .UnknownPrefix { at: err_at, prefix: pstr }
+    }
+    let needs_check: bool = might_be_invalid || st.prefixes.entries[idx].needs_auth_check
+    let prefix_iri: str = st.prefixes.entries[idx].iri
+    let total_len: u64 = prefix_iri.len() + local_bytes.len()
+    if !needs_check && total_len > 23u64 {
+        let out: std.text.Builder = std.text.Builder.with_capacity(total_len)
+        out.push_str(prefix_iri)
+        if local_bytes.len() > 0u64 {
+            try {
+                out.push_utf8(local_bytes)?
+            } catch {
+                _ => fail .InvalidUtf8 { at: err_at },
+            }
+        }
+        return NamedNode.new_unchecked(out.finish())
+    }
+    st.iri_buf.clear()
+    st.iri_buf.push_str(prefix_iri)
+    if local_bytes.len() > 0u64 {
+        try {
+            st.iri_buf.push_utf8(local_bytes)?
+        } catch {
+            _ => fail .InvalidUtf8 { at: err_at },
+        }
+    }
+    if needs_check && !st.lenient {
+        let _ = parse_iri_ref_bytes(st.iri_buf.view_of(), err_at, true)?
+    }
+    NamedNode.new_unchecked(st.iri_buf.to_str())
+}
+
+/// Scan a `PN_PREFIX` starting at `start`, returning `(end_pos, ended_with_colon)`.
+/// If `data[start] == ':'`, returns `(start, true)` (empty default prefix).
+priv fn scan_pname_or_word(data: [u8], start: u64) -> (u64, bool) fails { RdfError } {
+    let n: u64 = data.len()
+    if start >= n {
+        fail .UnexpectedEof { at: start }
+    }
+    if data[start] == 58u8 {
+        return (start, true)
+    }
+    let i: u64 = start
+    let b0: u8 = data[i]
+    if b0 < 128u8 {
+        if (LUT_CHAR[b0.to_u64()] & F_PN_BASE) == 0u8 {
+            fail .UnexpectedByte { at: i, byte: b0 }
+        }
+        i += 1u64
+    } else {
+        let (c0, w0) = decode_utf8(data, i)?
+        if !is_pn_chars_base(c0) {
+            fail .UnexpectedToken { at: i, expected: "prefix name or keyword" }
+        }
+        i += w0
+    }
+
+    while i < n {
+        let b: u8 = data[i]
+        if b == 58u8 {
+            if data[i - 1u64] == 46u8 {
+                fail .InvalidPrefixName { at: i - 1u64 }
+            }
+            return (i, true)
+        }
+        if b < 128u8 {
+            if (LUT_CHAR[b.to_u64()] & F_PN_CHAR) != 0u8 || b == 46u8 {
+                i += 1u64
+            } else {
+                break
+            }
+        } else {
+            let (cp, w) = decode_utf8(data, i)?
+            if is_pn_chars(cp) {
+                i += w
+            } else {
+                break
+            }
+        }
+    }
+    while i > start && data[i - 1u64] == 46u8 {
+        i -= 1u64
+    }
+    (i, false)
+}
+
+/// Parse a `PrefixedName` at `st.pos` and resolve it into a `NamedNode`.
+priv fn TurtleState.parse_prefixed_name(mut st: TurtleState, data: [u8]) -> NamedNode fails { RdfError } {
+    let start: u64 = st.pos
+    let (prefix_end, has_colon) = scan_pname_or_word(data, start)?
+    if !has_colon {
+        fail .UnexpectedToken { at: start, expected: "prefixed name (prefix:local)" }
+    }
+    let local_start: u64 = prefix_end + 1u64
+    let (local_end, used_buf, might_be_invalid) = st.scan_pn_local(data, local_start)?
+    st.pos = local_end
+    if used_buf {
+        return st.resolve_prefixed(data[start..prefix_end], st.local_buf.view_of(), might_be_invalid, start)?
+    }
+    st.resolve_prefixed(data[start..prefix_end], data[local_start..local_end], might_be_invalid, start)?
+}
+
+/// Parse an IRI (`<IRIREF>` or `PrefixedName`) at `st.pos`.
+priv fn TurtleState.parse_iri(mut st: TurtleState, data: [u8]) -> NamedNode fails { RdfError } {
+    if st.pos >= data.len() {
+        fail .UnexpectedEof { at: st.pos }
+    }
+    if data[st.pos] == 60u8 {
+        return st.parse_iriref(data)?
+    }
+    st.parse_prefixed_name(data)?
+}
+
+/// Parse `_:label` blank node at `st.pos`.
+priv fn TurtleState.parse_bnode_label(mut st: TurtleState, data: [u8]) -> BlankNode fails { RdfError } {
+    let start: u64 = st.pos
+    if start + 2u64 > data.len() || data[start] != 95u8 || data[start + 1u64] != 58u8 {
+        fail .InvalidBlankNodeLabel { at: start }
+    }
+    let end: u64 = scan_bnode_label_end(data, start + 2u64)?
+    st.pos = end
+    let id: str = try {
+        std.bytes.to_str(data[(start + 2u64)..end])?
+    } catch {
+        _ => fail .InvalidUtf8 { at: start + 2u64 },
+    }
+    st.note_explicit_bnode(id)
+    BlankNode.new_unchecked(move id)
+}
+
+/// Parse a `verb` (`'a'` or IRI) at `st.pos`, returning `.RdfType` without allocating for `'a'`.
+priv fn TurtleState.parse_verb_slot(mut st: TurtleState, data: [u8]) -> PredSlot fails { RdfError } {
+    let start: u64 = st.pos
+    let n: u64 = data.len()
+    if start >= n {
+        fail .UnexpectedEof { at: start }
+    }
+    let b: u8 = data[start]
+    if b == 97u8 && (start + 1u64 >= n || LUT_WS[data[start + 1u64].to_u64()] != 0u8) {
+        st.pos = start + 1u64
+        return .RdfType
+    }
+    if b == 60u8 {
+        return .Custom(st.parse_iriref(data)?)
+    }
+    let (word_end, has_colon) = scan_pname_or_word(data, start)?
+    if has_colon {
+        let local_start: u64 = word_end + 1u64
+        let (local_end, used_buf, might_be_invalid) = st.scan_pn_local(data, local_start)?
+        st.pos = local_end
+        if used_buf {
+            return .Custom(st.resolve_prefixed(data[start..word_end], st.local_buf.view_of(), might_be_invalid, start)?)
+        }
+        return .Custom(st.resolve_prefixed(data[start..word_end], data[local_start..local_end], might_be_invalid, start)?)
+    }
+    if word_end - start == 1u64 && data[start] == 97u8 {
+        st.pos = word_end
+        return .RdfType
+    }
+    fail .UnexpectedToken { at: start, expected: "verb (IRI or 'a')" }
+}
+
+/// Parse a `verb` (`'a'` or IRI) at `st.pos` into an owned `NamedNode`.
+priv fn TurtleState.parse_verb(mut st: TurtleState, data: [u8]) -> NamedNode fails { RdfError } {
+    match st.parse_verb_slot(data)? {
+        .RdfType => NamedNode.new_unchecked(RDF_TYPE.clone()),
+        .RdfFirst => NamedNode.new_unchecked(RDF_FIRST.clone()),
+        .Custom(n) => move n,
+    }
+}
+
+/// Parse a numeric literal (`INTEGER`, `DECIMAL`, or `DOUBLE`) at `st.pos`.
+priv fn TurtleState.parse_number(mut st: TurtleState, data: [u8]) -> Literal fails { RdfError } {
+    let start: u64 = st.pos
+    let n: u64 = data.len()
+    let i: u64 = start
+    if i < n && (data[i] == 43u8 || data[i] == 45u8) {
+        i += 1u64
+    }
+    let d_before: u64 = 0u64
+    while i < n && is_ascii_digit(data[i]) {
+        d_before += 1u64
+        i += 1u64
+    }
+    let has_dot: bool = false
+    let dot_pos: u64 = i
+    let d_after: u64 = 0u64
+    if i < n && data[i] == 46u8 {
+        has_dot = true
+        i += 1u64
+        while i < n && is_ascii_digit(data[i]) {
+            d_after += 1u64
+            i += 1u64
+        }
+    }
+    if i < n && (data[i] == 101u8 || data[i] == 69u8) {
+        i += 1u64
+        if i < n && (data[i] == 43u8 || data[i] == 45u8) {
+            i += 1u64
+        }
+        let d_exp: u64 = 0u64
+        while i < n && is_ascii_digit(data[i]) {
+            d_exp += 1u64
+            i += 1u64
+        }
+        if d_exp == 0u64 || (d_before == 0u64 && d_after == 0u64) {
+            fail .InvalidNumber { at: start }
+        }
+        st.pos = i
+        let s: str = try {
+            std.bytes.to_str_ascii(data[start..i])?
+        } catch {
+            _ => fail .InvalidNumber { at: start },
+        }
+        return Literal.double(move s)
+    }
+    if has_dot {
+        if d_after > 0u64 {
+            st.pos = i
+            let s: str = try {
+                std.bytes.to_str_ascii(data[start..i])?
+            } catch {
+                _ => fail .InvalidNumber { at: start },
+            }
+            return Literal.decimal(move s)
+        }
+        // Trailing dot terminates statement, not a decimal literal (e.g. `12.`)
+        i = dot_pos
+    }
+    if d_before == 0u64 {
+        fail .InvalidNumber { at: start }
+    }
+    st.pos = i
+    let s: str = try {
+        std.bytes.to_str_ascii(data[start..i])?
+    } catch {
+        _ => fail .InvalidNumber { at: start },
+    }
+    Literal.integer(move s)
+}
+
+/// Parse a string literal (short `'...'`/`"..."` or long `'''...'''`/`"""..."""`) + optional `@lang` or `^^iri`.
+priv fn TurtleState.parse_string_literal(mut st: TurtleState, data: [u8]) -> Literal fails { RdfError } {
+    let start: u64 = st.pos
+    let n: u64 = data.len()
+    let delim: u8 = data[start]
+    let (after_str, val) = if start + 2u64 < n && data[start + 1u64] == delim && data[start + 2u64] == delim {
+        scan_long_string(data, start, delim, mut st.scratch)?
+    } else {
+        scan_short_string(data, start, delim, st.lenient, mut st.scratch)?
+    }
+    let p: u64 = skip_ws(data, after_str)
+    if p < n && data[p] == 64u8 {
+        let (after_lang, lang) = scan_lang_tag(data, p, st.lenient)?
+        st.pos = after_lang
+        return Literal.lang_unchecked(move val, move lang)
+    }
+    if p + 1u64 < n && data[p] == 94u8 && data[p + 1u64] == 94u8 {
+        st.pos = skip_ws(data, p + 2u64)
+        let dt_at: u64 = st.pos
+        let dt: NamedNode = st.parse_iri(data)?
+        if !st.lenient && dt.iri == RDF_LANG_STRING {
+            fail .InvalidLiteralDatatype { at: dt_at }
+        }
+        return Literal.typed_unchecked(move val, move dt.iri)
+    }
+    st.pos = after_str
+    Literal.simple(move val)
+}
+
+/// Parse an RDF-star quoted triple `<< s p o >>` at `st.pos`.
+priv fn TurtleState.parse_quoted_triple(
+    mut st: TurtleState,
+    data: [u8],
+    depth: u64,
+) -> QuotedTriple fails { RdfError } {
+    let start: u64 = st.pos
+    if !st.rdf_star {
+        fail .RdfStarDisabled { at: start }
+    }
+    if depth >= st.max_depth {
+        fail .MaxDepthExceeded { at: start, max_depth: st.max_depth }
+    }
+    let n: u64 = data.len()
+    st.pos = skip_ws(data, start + 2u64)
+
+    // Subject: iri | BlankNode | quotedTriple
+    let subj: Subject = if st.pos >= n {
+        fail .UnexpectedEof { at: st.pos }
+    } else if data[st.pos] == 60u8 {
+        if st.pos + 1u64 < n && data[st.pos + 1u64] == 60u8 {
+            let inner: QuotedTriple = st.parse_quoted_triple(data, depth + 1u64)?
+            Subject.quoted(move inner)
+        } else {
+            .Named(st.parse_iriref(data)?)
+        }
+    } else if data[st.pos] == 95u8 {
+        .Blank(st.parse_bnode_label(data)?)
+    } else if data[st.pos] == 91u8 {
+        let p2: u64 = skip_ws(data, st.pos + 1u64)
+        if p2 >= n || data[p2] != 93u8 {
+            fail .UnexpectedToken { at: p2, expected: "']' for anonymous blank node in quoted triple" }
+        }
+        st.pos = p2 + 1u64
+        .Blank(st.fresh_bnode())
+    } else {
+        .Named(st.parse_prefixed_name(data)?)
+    }
+
+    st.pos = skip_ws(data, st.pos)
+    let pred: NamedNode = st.parse_verb(data)?
+    st.pos = skip_ws(data, st.pos)
+
+    // Object: iri | BlankNode | literal | quotedTriple
+    if st.pos >= n {
+        fail .UnexpectedEof { at: st.pos }
+    }
+    let ob: u8 = data[st.pos]
+    let obj: Term = if ob == 60u8 {
+        if st.pos + 1u64 < n && data[st.pos + 1u64] == 60u8 {
+            let inner: QuotedTriple = st.parse_quoted_triple(data, depth + 1u64)?
+            Term.quoted(move inner)
+        } else {
+            .Named(st.parse_iriref(data)?)
+        }
+    } else if ob == 95u8 {
+        .Blank(st.parse_bnode_label(data)?)
+    } else if ob == 91u8 {
+        let p2: u64 = skip_ws(data, st.pos + 1u64)
+        if p2 >= n || data[p2] != 93u8 {
+            fail .UnexpectedToken { at: p2, expected: "']' for anonymous blank node in quoted triple" }
+        }
+        st.pos = p2 + 1u64
+        .Blank(st.fresh_bnode())
+    } else if ob == 34u8 || ob == 39u8 {
+        .Literal(st.parse_string_literal(data)?)
+    } else if is_ascii_digit(ob) || ob == 43u8 || ob == 45u8 || ob == 46u8 {
+        .Literal(st.parse_number(data)?)
+    } else {
+        let wstart: u64 = st.pos
+        let (wend, has_colon) = scan_pname_or_word(data, wstart)?
+        if has_colon {
+            let ls: u64 = wend + 1u64
+            let (le, ub, inv) = st.scan_pn_local(data, ls)?
+            st.pos = le
+            let nn: NamedNode = if ub {
+                st.resolve_prefixed(data[wstart..wend], st.local_buf.view_of(), inv, wstart)?
+            } else {
+                st.resolve_prefixed(data[wstart..wend], data[ls..le], inv, wstart)?
+            }
+            .Named(move nn)
+        } else if std.bytes.eq(data[wstart..wend], "true") {
+            st.pos = wend
+            .Literal(Literal.boolean("true"))
+        } else if std.bytes.eq(data[wstart..wend], "false") {
+            st.pos = wend
+            .Literal(Literal.boolean("false"))
+        } else {
+            fail .UnexpectedToken { at: wstart, expected: "quoted triple object" }
+        }
+    }
+
+    st.pos = skip_ws(data, st.pos)
+    if st.pos + 1u64 >= n || data[st.pos] != 62u8 || data[st.pos + 1u64] != 62u8 {
+        fail .UnexpectedToken { at: st.pos, expected: "'>>'" }
+    }
+    st.pos += 2u64
+    QuotedTriple { subject: subj, predicate: pred, object: obj }
+}
+
+/// Parse `@prefix` / `PREFIX` directive body (after the keyword). If `expect_dot`, requires trailing `.`.
+priv fn TurtleState.parse_prefix_directive(
+    mut st: TurtleState,
+    data: [u8],
+    expect_dot: bool,
+) fails { RdfError } {
+    st.pos = skip_ws(data, st.pos)
+    let pstart: u64 = st.pos
+    let (pend, has_colon) = scan_pname_or_word(data, pstart)?
+    if !has_colon {
+        fail .InvalidPrefixName { at: pstart }
+    }
+    st.pos = skip_ws(data, pend + 1u64)
+    let iri_node: NamedNode = st.parse_iriref(data)?
+    let parsed: ParsedIri = parse_iri_ref_bytes(iri_node.iri, st.pos, false)?
+    let needs_auth: bool = parsed.path_start == parsed.path_end
+    st.prefixes.insert(data[pstart..pend], move iri_node.iri, needs_auth)
+    if expect_dot {
+        st.pos = skip_ws(data, st.pos)
+        if st.pos >= data.len() || data[st.pos] != 46u8 {
+            fail .UnexpectedToken { at: st.pos, expected: "'.' after @prefix" }
+        }
+        st.pos += 1u64
+    }
+}
+
+/// Parse `@base` / `BASE` directive body (after the keyword). If `expect_dot`, requires trailing `.`.
+priv fn TurtleState.parse_base_directive(
+    mut st: TurtleState,
+    data: [u8],
+    expect_dot: bool,
+) fails { RdfError } {
+    st.pos = skip_ws(data, st.pos)
+    let iri_at: u64 = st.pos
+    let iri_node: NamedNode = st.parse_iriref(data)?
+    let bp: ParsedIri = parse_iri_ref_bytes(iri_node.iri, iri_at, true)?
+    st.base_iri = move iri_node.iri
+    st.base_parsed = bp
+    st.has_base = true
+    if expect_dot {
+        st.pos = skip_ws(data, st.pos)
+        if st.pos >= data.len() || data[st.pos] != 46u8 {
+            fail .UnexpectedToken { at: st.pos, expected: "'.' after @base" }
+        }
+        st.pos += 1u64
+    }
+}
+
+/// Parse a TriG graph name (`<IRI>`, `prefix:local`, `_:bnode`, or `[ ]`) after `GRAPH`.
+priv fn TurtleState.parse_graph_name(mut st: TurtleState, data: [u8]) -> GraphName fails { RdfError } {
+    let n: u64 = data.len()
+    if st.pos >= n {
+        fail .UnexpectedEof { at: st.pos }
+    }
+    let b: u8 = data[st.pos]
+    if b == 60u8 {
+        return .Named(st.parse_iriref(data)?)
+    }
+    if b == 95u8 {
+        return .Blank(st.parse_bnode_label(data)?)
+    }
+    if b == 91u8 {
+        let p2: u64 = skip_ws(data, st.pos + 1u64)
+        if p2 >= n || data[p2] != 93u8 {
+            fail .UnexpectedToken { at: p2, expected: "']' for anonymous graph name" }
+        }
+        st.pos = p2 + 1u64
+        return .Blank(st.fresh_bnode())
+    }
+    .Named(st.parse_prefixed_name(data)?)
+}
+
+/// Core non-recursive streaming parser for Turtle 1.1 (`allow_graphs == false`) and TriG 1.1 (`allow_graphs == true`).
+/// Calls `on_quad(subject, predicate, object, graph)` with borrowed terms in exact `oxttl` emission order.
+priv fn parse_terse_each(
+    data: [u8],
+    allow_graphs: bool,
+    opts: ParseOptions,
+    on_quad: (Subject, NamedNode, Term, GraphName) -> (),
+) fails { RdfError } {
+    let n: u64 = data.len()
+    let st: TurtleState = make_turtle_state(opts)?
+    let subjects: Vec<Subject> = Vec.with_capacity<Subject>(8u64)
+    let predicates: Vec<PredSlot> = Vec.with_capacity<PredSlot>(8u64)
+    let frames: Vec<NestFrame> = Vec.with_capacity<NestFrame>(8u64)
+    let cur_graph: GraphName = .DefaultGraph
+    let in_graph_block: bool = false
+    let nn_rdf_type: NamedNode = NamedNode.new_unchecked(RDF_TYPE.clone())
+    let nn_rdf_first: NamedNode = NamedNode.new_unchecked(RDF_FIRST.clone())
+    let nn_rdf_rest: NamedNode = NamedNode.new_unchecked(RDF_REST.clone())
+    let term_rdf_nil: Term = Term.named_unchecked(RDF_NIL.clone())
+
+    while true {
+        st.pos = skip_ws(data, st.pos)
+        if st.pos >= n {
+            if in_graph_block {
+                fail .UnexpectedEof { at: st.pos }
+            }
+            break
+        }
+
+        let b0: u8 = data[st.pos]
+
+        // Inside a TriG `{ ... }` block: check for closing `}`
+        if in_graph_block && b0 == 125u8 {
+            st.pos += 1u64
+            in_graph_block = false
+            cur_graph = .DefaultGraph
+            continue
+        }
+
+        // Top-level directives (`@prefix`, `@base`, `PREFIX`, `BASE`) and TriG graph openers (`GRAPH`, `{`)
+        if !in_graph_block {
+            if b0 == 64u8 {
+                let dstart: u64 = st.pos + 1u64
+                let dend: u64 = dstart
+                while dend < n && is_ascii_alpha(data[dend]) {
+                    dend += 1u64
+                }
+                let kw: [u8] = data[dstart..dend]
+                if std.bytes.eq(kw, "prefix") {
+                    st.pos = dend
+                    st.parse_prefix_directive(data, true)?
+                    continue
+                }
+                if std.bytes.eq(kw, "base") {
+                    st.pos = dend
+                    st.parse_base_directive(data, true)?
+                    continue
+                }
+                fail .UnexpectedToken { at: st.pos, expected: "'@prefix' or '@base'" }
+            }
+            if allow_graphs && b0 == 123u8 {
+                st.pos += 1u64
+                cur_graph = .DefaultGraph
+                in_graph_block = true
+                continue
+            }
+        }
+
+        // Begin parsing one statement (or TriG `label { ... }` / `PREFIX` / `BASE` / `GRAPH`)
+        subjects.clear()
+        predicates.clear()
+        frames.clear()
+        let mode: StmtMode = .NeedVerb
+
+        if b0 == 91u8 {
+            // '[': empty ANON `[ ]` or subject blankNodePropertyList `[ predicateObjectList ]`
+            st.pos = skip_ws(data, st.pos + 1u64)
+            if st.pos < n && data[st.pos] == 93u8 {
+                st.pos += 1u64
+                let bn: BlankNode = st.fresh_bnode()
+                if allow_graphs && !in_graph_block {
+                    let peek: u64 = skip_ws(data, st.pos)
+                    if peek < n && data[peek] == 123u8 {
+                        st.pos = peek + 1u64
+                        cur_graph = .Blank(move bn)
+                        in_graph_block = true
+                        continue
+                    }
+                }
+                subjects.push(.Blank(move bn))
+                mode = .NeedVerb
+            } else {
+                if st.max_depth == 0u64 {
+                    fail .MaxDepthExceeded { at: st.pos, max_depth: st.max_depth }
+                }
+                let bn2: BlankNode = st.fresh_bnode()
+                subjects.push(.Blank(move bn2))
+                frames.push(.SubjBnodeList)
+                mode = .NeedVerb
+            }
+        } else if b0 == 40u8 {
+            // '(': subject collection
+            st.pos = skip_ws(data, st.pos + 1u64)
+            if st.pos < n && data[st.pos] == 41u8 {
+                st.pos += 1u64
+                subjects.push(Subject.named_unchecked(RDF_NIL.clone()))
+                mode = .NeedVerb
+            } else {
+                if st.max_depth == 0u64 {
+                    fail .MaxDepthExceeded { at: st.pos, max_depth: st.max_depth }
+                }
+                let root: BlankNode = st.fresh_bnode()
+                subjects.push(.Blank(root.clone()))
+                subjects.push(.Blank(move root))
+                predicates.push(.RdfFirst)
+                frames.push(.SubjCollection)
+                mode = .NeedObject
+            }
+        } else if b0 == 60u8 {
+            if st.pos + 1u64 < n && data[st.pos + 1u64] == 60u8 {
+                let qt: QuotedTriple = st.parse_quoted_triple(data, 0u64)?
+                subjects.push(Subject.quoted(move qt))
+                mode = .NeedVerb
+            } else {
+                let iri: NamedNode = st.parse_iriref(data)?
+                if allow_graphs && !in_graph_block {
+                    let peek: u64 = skip_ws(data, st.pos)
+                    if peek < n && data[peek] == 123u8 {
+                        st.pos = peek + 1u64
+                        cur_graph = .Named(move iri)
+                        in_graph_block = true
+                        continue
+                    }
+                }
+                subjects.push(.Named(move iri))
+                mode = .NeedVerb
+            }
+        } else if b0 == 95u8 {
+            let bn: BlankNode = st.parse_bnode_label(data)?
+            if allow_graphs && !in_graph_block {
+                let peek: u64 = skip_ws(data, st.pos)
+                if peek < n && data[peek] == 123u8 {
+                    st.pos = peek + 1u64
+                    cur_graph = .Blank(move bn)
+                    in_graph_block = true
+                    continue
+                }
+            }
+            subjects.push(.Blank(move bn))
+            mode = .NeedVerb
+        } else {
+            let wstart: u64 = st.pos
+            let (wend, has_colon) = scan_pname_or_word(data, wstart)?
+            if !has_colon {
+                if !in_graph_block {
+                    if std.bytes.eq_ignore_ascii_case(data, wstart, wend, "prefix") {
+                        st.pos = wend
+                        st.parse_prefix_directive(data, false)?
+                        continue
+                    }
+                    if std.bytes.eq_ignore_ascii_case(data, wstart, wend, "base") {
+                        st.pos = wend
+                        st.parse_base_directive(data, false)?
+                        continue
+                    }
+                    if allow_graphs && std.bytes.eq_ignore_ascii_case(data, wstart, wend, "graph") {
+                        st.pos = skip_ws(data, wend)
+                        let gn: GraphName = st.parse_graph_name(data)?
+                        st.pos = skip_ws(data, st.pos)
+                        if st.pos >= n || data[st.pos] != 123u8 {
+                            fail .UnexpectedToken { at: st.pos, expected: "'{' after GRAPH name" }
+                        }
+                        st.pos += 1u64
+                        cur_graph = move gn
+                        in_graph_block = true
+                        continue
+                    }
+                }
+                fail .UnexpectedToken { at: wstart, expected: "subject or directive" }
+            }
+            let ls: u64 = wend + 1u64
+            let (le, ub, inv) = st.scan_pn_local(data, ls)?
+            st.pos = le
+            let iri: NamedNode = if ub {
+                st.resolve_prefixed(data[wstart..wend], st.local_buf.view_of(), inv, wstart)?
+            } else {
+                st.resolve_prefixed(data[wstart..wend], data[ls..le], inv, wstart)?
+            }
+            if allow_graphs && !in_graph_block {
+                let peek: u64 = skip_ws(data, st.pos)
+                if peek < n && data[peek] == 123u8 {
+                    st.pos = peek + 1u64
+                    cur_graph = .Named(move iri)
+                    in_graph_block = true
+                    continue
+                }
+            }
+            subjects.push(.Named(move iri))
+            mode = .NeedVerb
+        }
+
+        // Execute statement iteratively using flat `subjects`, `predicates`, `frames` stacks
+        let stmt_done: bool = false
+        while !stmt_done {
+            st.pos = skip_ws(data, st.pos)
+            match mode {
+                .NeedVerb => {
+                    let pred: PredSlot = st.parse_verb_slot(data)?
+                    predicates.push(move pred)
+                    mode = .NeedObject
+                },
+                .NeedObject => {
+                    if st.pos >= n {
+                        fail .UnexpectedEof { at: st.pos }
+                    }
+                    let ob: u8 = data[st.pos]
+                    if ob == 91u8 {
+                        // '[' object blank node / property list
+                        st.pos = skip_ws(data, st.pos + 1u64)
+                        if st.pos < n && data[st.pos] == 93u8 {
+                            st.pos += 1u64
+                            let bn: BlankNode = st.fresh_bnode()
+                            let s_top: u64 = subjects.len() - 1u64
+                            let p_top: u64 = predicates.len() - 1u64
+                            match predicates[p_top] {
+                                .RdfType => on_quad(subjects[s_top], nn_rdf_type, .Blank(move bn), cur_graph),
+                                .RdfFirst => on_quad(subjects[s_top], nn_rdf_first, .Blank(move bn), cur_graph),
+                                .Custom(p) => on_quad(subjects[s_top], p, .Blank(move bn), cur_graph),
+                            }
+                            mode = .AfterObject
+                        } else {
+                            if frames.len() >= st.max_depth {
+                                fail .MaxDepthExceeded { at: st.pos, max_depth: st.max_depth }
+                            }
+                            let bn: BlankNode = st.fresh_bnode()
+                            subjects.push(.Blank(move bn))
+                            frames.push(.ObjBnodeList)
+                            mode = .NeedVerb
+                        }
+                    } else if ob == 40u8 {
+                        // '(' object collection
+                        st.pos = skip_ws(data, st.pos + 1u64)
+                        if st.pos < n && data[st.pos] == 41u8 {
+                            st.pos += 1u64
+                            let s_top: u64 = subjects.len() - 1u64
+                            let p_top: u64 = predicates.len() - 1u64
+                            match predicates[p_top] {
+                                .RdfType => on_quad(subjects[s_top], nn_rdf_type, term_rdf_nil, cur_graph),
+                                .RdfFirst => on_quad(subjects[s_top], nn_rdf_first, term_rdf_nil, cur_graph),
+                                .Custom(p) => on_quad(subjects[s_top], p, term_rdf_nil, cur_graph),
+                            }
+                            mode = .AfterObject
+                        } else {
+                            if frames.len() >= st.max_depth {
+                                fail .MaxDepthExceeded { at: st.pos, max_depth: st.max_depth }
+                            }
+                            let root: BlankNode = st.fresh_bnode()
+                            let s_top: u64 = subjects.len() - 1u64
+                            let p_top: u64 = predicates.len() - 1u64
+                            match predicates[p_top] {
+                                .RdfType => on_quad(subjects[s_top], nn_rdf_type, .Blank(root.clone()), cur_graph),
+                                .RdfFirst => on_quad(subjects[s_top], nn_rdf_first, .Blank(root.clone()), cur_graph),
+                                .Custom(p) => on_quad(subjects[s_top], p, .Blank(root.clone()), cur_graph),
+                            }
+                            subjects.push(.Blank(move root))
+                            predicates.push(.RdfFirst)
+                            frames.push(.ObjCollection)
+                            mode = .NeedObject
+                        }
+                    } else {
+                        // Leaf object (IRI, prefixed name, blank node, literal, number, boolean, or RDF-star quoted triple)
+                        let obj: Term = if ob == 60u8 {
+                            if st.pos + 1u64 < n && data[st.pos + 1u64] == 60u8 {
+                                let qt: QuotedTriple = st.parse_quoted_triple(data, frames.len())?
+                                Term.quoted(move qt)
+                            } else {
+                                .Named(st.parse_iriref(data)?)
+                            }
+                        } else if ob == 34u8 || ob == 39u8 {
+                            .Literal(st.parse_string_literal(data)?)
+                        } else if ob == 95u8 {
+                            .Blank(st.parse_bnode_label(data)?)
+                        } else if is_ascii_digit(ob) || ob == 43u8 || ob == 45u8 || ob == 46u8 {
+                            .Literal(st.parse_number(data)?)
+                        } else {
+                            let wstart: u64 = st.pos
+                            let (wend, has_colon) = scan_pname_or_word(data, wstart)?
+                            if has_colon {
+                                let ls: u64 = wend + 1u64
+                                let (le, ub, inv) = st.scan_pn_local(data, ls)?
+                                st.pos = le
+                                let nn: NamedNode = if ub {
+                                    st.resolve_prefixed(data[wstart..wend], st.local_buf.view_of(), inv, wstart)?
+                                } else {
+                                    st.resolve_prefixed(data[wstart..wend], data[ls..le], inv, wstart)?
+                                }
+                                .Named(move nn)
+                            } else if std.bytes.eq(data[wstart..wend], "true") {
+                                st.pos = wend
+                                .Literal(Literal.boolean("true"))
+                            } else if std.bytes.eq(data[wstart..wend], "false") {
+                                st.pos = wend
+                                .Literal(Literal.boolean("false"))
+                            } else {
+                                fail .UnexpectedToken { at: wstart, expected: "RDF object" }
+                            }
+                        }
+                        let s_top: u64 = subjects.len() - 1u64
+                        let p_top: u64 = predicates.len() - 1u64
+                        match predicates[p_top] {
+                            .RdfType => on_quad(subjects[s_top], nn_rdf_type, obj, cur_graph),
+                            .RdfFirst => on_quad(subjects[s_top], nn_rdf_first, obj, cur_graph),
+                            .Custom(p) => on_quad(subjects[s_top], p, obj, cur_graph),
+                        }
+                        mode = .AfterObject
+                    }
+                },
+                .AfterObject => {
+                    let flen: u64 = frames.len()
+                    let in_coll: bool = flen > 0u64
+                        && (frames[flen - 1u64] is .ObjCollection | .SubjCollection)
+                    if in_coll {
+                        let old_subj: Subject = try {
+                            subjects.pop()?
+                        } catch {
+                            _ => fail .UnexpectedEof { at: st.pos },
+                        }
+                        if st.pos < n && data[st.pos] == 41u8 {
+                            st.pos += 1u64
+                            if predicates.len() > 0u64 {
+                                predicates.truncate(predicates.len() - 1u64)
+                            }
+                            let frame: NestFrame = try {
+                                frames.pop()?
+                            } catch {
+                                _ => fail .UnexpectedEof { at: st.pos },
+                            }
+                            on_quad(old_subj, nn_rdf_rest, term_rdf_nil, cur_graph)
+                            if frame is .SubjCollection {
+                                mode = .NeedVerb
+                            } else {
+                                mode = .AfterObject
+                            }
+                        } else {
+                            let next_bn: BlankNode = st.fresh_bnode()
+                            on_quad(old_subj, nn_rdf_rest, .Blank(next_bn.clone()), cur_graph)
+                            subjects.push(.Blank(move next_bn))
+                            mode = .NeedObject
+                        }
+                    } else if st.pos < n && data[st.pos] == 44u8 {
+                        // ',' -> next object for same subject and predicate
+                        st.pos += 1u64
+                        mode = .NeedObject
+                    } else {
+                        // End of objectList -> pop predicate
+                        if predicates.len() > 0u64 {
+                            predicates.truncate(predicates.len() - 1u64)
+                        }
+                        let continue_pred: bool = false
+                        if st.pos < n && data[st.pos] == 59u8 {
+                            // Consume one or more ';'
+                            while st.pos < n && data[st.pos] == 59u8 {
+                                st.pos = skip_ws(data, st.pos + 1u64)
+                            }
+                            if st.pos < n {
+                                let nb: u8 = data[st.pos]
+                                if nb != 46u8 && nb != 93u8 && nb != 125u8 {
+                                    continue_pred = true
+                                }
+                            }
+                        }
+                        if continue_pred {
+                            mode = .NeedVerb
+                        } else if flen == 0u64 {
+                            // Top-level statement finished
+                            if subjects.len() > 0u64 {
+                                subjects.truncate(subjects.len() - 1u64)
+                            }
+                            stmt_done = true
+                        } else {
+                            let frame: NestFrame = try {
+                                frames.pop()?
+                            } catch {
+                                _ => fail .UnexpectedEof { at: st.pos },
+                            }
+                            if st.pos >= n || data[st.pos] != 93u8 {
+                                fail .UnexpectedToken { at: st.pos, expected: "']'" }
+                            }
+                            st.pos += 1u64
+                            match frame {
+                                .ObjBnodeList => {
+                                    let inner: Subject = try {
+                                        subjects.pop()?
+                                    } catch {
+                                        _ => fail .UnexpectedEof { at: st.pos },
+                                    }
+                                    let s_top: u64 = subjects.len() - 1u64
+                                    let p_top: u64 = predicates.len() - 1u64
+                                    match predicates[p_top] {
+                                        .RdfType => on_quad(subjects[s_top], nn_rdf_type, inner.into_term(), cur_graph),
+                                        .RdfFirst => on_quad(subjects[s_top], nn_rdf_first, inner.into_term(), cur_graph),
+                                        .Custom(p) => on_quad(subjects[s_top], p, inner.into_term(), cur_graph),
+                                    }
+                                    mode = .AfterObject
+                                },
+                                .SubjBnodeList => {
+                                    st.pos = skip_ws(data, st.pos)
+                                    if st.pos < n && (data[st.pos] == 46u8 || (in_graph_block && data[st.pos] == 125u8)) {
+                                        if subjects.len() > 0u64 {
+                                            subjects.truncate(subjects.len() - 1u64)
+                                        }
+                                        stmt_done = true
+                                    } else {
+                                        mode = .NeedVerb
+                                    }
+                                },
+                                _ => {
+                                    fail .UnexpectedToken { at: st.pos, expected: "statement terminator" }
+                                },
+                            }
+                        }
+                    }
+                },
+            }
+        }
+
+        // Expect statement terminator: '.' (or '}' inside TriG graph block)
+        st.pos = skip_ws(data, st.pos)
+        if st.pos >= n {
+            fail .UnexpectedToken { at: st.pos, expected: "'.'" }
+        }
+        let end_b: u8 = data[st.pos]
+        if end_b == 46u8 {
+            st.pos += 1u64
+        } else if in_graph_block && end_b == 125u8 {
+            st.pos += 1u64
+            in_graph_block = false
+            cur_graph = .DefaultGraph
+        } else {
+            fail .UnexpectedToken { at: st.pos, expected: "'.'" }
+        }
+    }
+}
+
+/// Stream-parse W3C RDF 1.1 Turtle, invoking `on_triple` with borrowed `(subject, predicate, object)`.
+pub fn parse_turtle_each(
+    input: [u8],
+    opts: ParseOptions,
+    on_triple: (Subject, NamedNode, Term) -> (),
+) fails { RdfError } {
+    parse_terse_each(input, false, opts) { s, p, o, _g =>
+        on_triple(s, p, o)
+    }?
+}
+
+/// Parse W3C RDF 1.1 Turtle with explicit `ParseOptions` into a `Vec<Triple>`.
+pub fn parse_turtle_with(input: [u8], opts: ParseOptions) -> Vec<Triple> fails { RdfError } {
+    let est: u64 = input.len() / 48u64
+    let out: Vec<Triple> = Vec.with_capacity<Triple>(est)
+    parse_turtle_each(input, opts) { s, p, o =>
+        out.push(Triple.new(s.clone(), p.clone(), o.clone()))
+    }?
+    out
+}
+
+/// Parse W3C RDF 1.1 Turtle with default strict options into a `Vec<Triple>`.
+pub fn parse_turtle(input: [u8]) -> Vec<Triple> fails { RdfError } {
+    parse_turtle_with(input, ParseOptions.default())?
+}
+
+/// Stream-parse W3C RDF 1.1 TriG, invoking `on_quad` with borrowed `(subject, predicate, object, graph)`.
+pub fn parse_trig_each(
+    input: [u8],
+    opts: ParseOptions,
+    on_quad: (Subject, NamedNode, Term, GraphName) -> (),
+) fails { RdfError } {
+    parse_terse_each(input, true, opts, on_quad)?
+}
+
+/// Parse W3C RDF 1.1 TriG with explicit `ParseOptions` into a `Vec<Quad>`.
+pub fn parse_trig_with(input: [u8], opts: ParseOptions) -> Vec<Quad> fails { RdfError } {
+    let est: u64 = input.len() / 48u64
+    let out: Vec<Quad> = Vec.with_capacity<Quad>(est)
+    parse_trig_each(input, opts) { s, p, o, g =>
+        out.push(Quad.new(s.clone(), p.clone(), o.clone(), g.clone()))
+    }?
+    out
+}
+
+/// Parse W3C RDF 1.1 TriG with default strict options into a `Vec<Quad>`.
+pub fn parse_trig(input: [u8]) -> Vec<Quad> fails { RdfError } {
+    parse_trig_with(input, ParseOptions.default())?
+}

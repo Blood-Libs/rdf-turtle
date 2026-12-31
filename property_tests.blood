@@ -1,0 +1,198 @@
+/// `std.Tape` property-based and arbitrary-byte fuzz tests verifying panic-freedom,
+/// lossless round-trip serialization across all four formats, and RFC 3986 resolution invariants.
+namespace rdf_turtle
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn draw_ident(mut t: std.Tape, prefix: str) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(16u64)
+    out.push_str(prefix)
+    let len: u64 = 1u64 + t.pick(6u64)
+    for _ in 0u64..len {
+        let k: u64 = t.pick(36u64)
+        let b: u8 = if k < 26u64 {
+            (97u64 + k).to_u8()
+        } else {
+            (48u64 + (k - 26u64)).to_u8()
+        }
+        out.push_byte(b & 127u8)
+    }
+    out.finish()
+}
+
+priv fn draw_literal_text(mut t: std.Tape) -> str {
+    let alphabet: [u8; 16] = [
+        97u8, 98u8, 32u8, 34u8, 39u8, 92u8, 10u8, 13u8,
+        9u8, 8u8, 12u8, 1u8, 48u8, 60u8, 62u8, 35u8,
+    ]
+    let len: u64 = t.pick(20u64)
+    let out: std.text.Builder = std.text.Builder.with_capacity(len)
+    for _ in 0u64..len {
+        let b: u8 = alphabet[t.pick(16u64)] & 127u8
+        out.push_byte(b & 127u8)
+    }
+    out.finish()
+}
+
+priv fn draw_subject(mut t: std.Tape) -> Subject {
+    if t.pick(3u64) == 0u64 {
+        Subject.blank_unchecked(draw_ident(mut t, "b"))
+    } else {
+        let seg: str = draw_ident(mut t, "s")
+        let iri: str = "http://example.org/${seg}"
+        Subject.named_unchecked(move iri)
+    }
+}
+
+priv fn draw_term(mut t: std.Tape) -> Term {
+    let kind: u64 = t.pick(6u64)
+    if kind == 0u64 {
+        let seg: str = draw_ident(mut t, "o")
+        let iri: str = "http://example.org/${seg}"
+        return Term.named_unchecked(move iri)
+    }
+    if kind == 1u64 {
+        return Term.blank_unchecked(draw_ident(mut t, "bn"))
+    }
+    if kind == 2u64 {
+        return .Literal(Literal.simple(draw_literal_text(mut t)))
+    }
+    if kind == 3u64 {
+        let langs: [str; 4] = ["en", "pt-br", "fr", "zh-hans"]
+        let lang: str = langs[t.pick(4u64)].clone()
+        return .Literal(Literal.lang_unchecked(draw_literal_text(mut t), move lang))
+    }
+    if kind == 4u64 {
+        let n: u64 = t.pick(10000u64)
+        return .Literal(Literal.integer("${n}"))
+    }
+    let bv: str = if t.pick(2u64) == 0u64 { "true" } else { "false" }
+    .Literal(Literal.boolean(move bv))
+}
+
+priv fn draw_graph_name(mut t: std.Tape) -> GraphName {
+    let kind: u64 = t.pick(3u64)
+    if kind == 0u64 {
+        return .DefaultGraph
+    }
+    if kind == 1u64 {
+        let seg: str = draw_ident(mut t, "g")
+        let iri: str = "http://example.org/graph/${seg}"
+        return .Named(NamedNode.new_unchecked(move iri))
+    }
+    .Blank(BlankNode.new_unchecked(draw_ident(mut t, "gb")))
+}
+
+test "tape fuzz: arbitrary bytes never trap in Turtle, TriG, N-Triples, N-Quads, or IRI resolver" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = draw_bytes(mut t, 96u64)
+    let view: [u8] = raw.view_of()
+
+    let r1: Result<Vec<Triple>, RdfError> = try parse_turtle(view)
+    let r2: Result<Vec<Quad>, RdfError> = try parse_trig(view)
+    let r3: Result<Vec<Triple>, RdfError> = try parse_ntriples(view)
+    let r4: Result<Vec<Quad>, RdfError> = try parse_nquads(view)
+    let r5: Result<Vec<Triple>, RdfError> = try parse_turtle_with(view, ParseOptions.with_rdf_star())
+    let r6: Result<ParsedIri, RdfError> = try parse_iri_ref_bytes(view, 0u64, false)
+
+    assert r1.is_ok() || r1.is_err()
+    assert r2.is_ok() || r2.is_err()
+    assert r3.is_ok() || r3.is_err()
+    assert r4.is_ok() || r4.is_err()
+    assert r5.is_ok() || r5.is_err()
+    assert r6.is_ok() || r6.is_err()
+}
+
+test "tape property: lossless round-trip through N-Triples and Turtle" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = 1u64 + t.pick(8u64)
+    let triples: Vec<Triple> = Vec.with_capacity<Triple>(count)
+    for _ in 0u64..count {
+        let s: Subject = draw_subject(mut t)
+        let p: NamedNode = if t.pick(4u64) == 0u64 {
+            NamedNode.new_unchecked(RDF_TYPE.clone())
+        } else {
+            let pseg: str = draw_ident(mut t, "p")
+            NamedNode.new_unchecked("http://example.org/${pseg}")
+        }
+        let o: Term = draw_term(mut t)
+        triples.push(Triple.new(move s, move p, move o))
+    }
+
+    let nt: str = to_ntriples(triples.view_of())
+    let rt_nt: Vec<Triple> = parse_ntriples(nt)?
+    assert rt_nt == triples
+
+    let wopts: TurtleWriteOptions = TurtleWriteOptions {
+        prefixes: [("ex", "http://example.org/")],
+        base_iri: .None,
+        group_by_subject: true,
+        abbreviate_rdf_type: true,
+    }
+    let ttl: str = to_turtle(triples.view_of(), wopts)
+    let rt_ttl: Vec<Triple> = parse_turtle(ttl)?
+    assert rt_ttl == triples
+}
+
+test "tape property: lossless round-trip through N-Quads and TriG" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = 1u64 + t.pick(8u64)
+    let quads: Vec<Quad> = Vec.with_capacity<Quad>(count)
+    for _ in 0u64..count {
+        let s: Subject = draw_subject(mut t)
+        let pseg: str = draw_ident(mut t, "p")
+        let p: NamedNode = NamedNode.new_unchecked("http://example.org/${pseg}")
+        let o: Term = draw_term(mut t)
+        let g: GraphName = draw_graph_name(mut t)
+        quads.push(Quad.new(move s, move p, move o, move g))
+    }
+
+    let nq: str = to_nquads(quads.view_of())
+    let rt_nq: Vec<Quad> = parse_nquads(nq)?
+    assert rt_nq == quads
+
+    let wopts: TurtleWriteOptions = TurtleWriteOptions {
+        prefixes: [("ex", "http://example.org/")],
+        base_iri: .None,
+        group_by_subject: true,
+        abbreviate_rdf_type: true,
+    }
+    let trig: str = to_trig(quads.view_of(), wopts)
+    let rt_trig: Vec<Quad> = parse_trig(trig)?
+    assert rt_trig == quads
+}
+
+test "tape property: RFC 3986 relative path resolution always yields valid normalized absolute IRI" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let segs: [str; 6] = ["a", "b", "item", ".", "..", "sub"]
+    let parts: u64 = 1u64 + t.pick(6u64)
+    let rel: std.text.Builder = std.text.Builder.with_capacity(32u64)
+    if t.pick(2u64) == 0u64 {
+        rel.push_byte(47u8)
+    }
+    for i in 0u64..parts {
+        if i > 0u64 {
+            rel.push_byte(47u8)
+        }
+        rel.push_str(segs[t.pick(6u64)])
+    }
+    if t.pick(3u64) == 0u64 {
+        rel.push_str("?q=1")
+    }
+    if t.pick(3u64) == 0u64 {
+        rel.push_str("#f")
+    }
+    let rel_str: str = rel.finish()
+    let resolved: str = resolve_iri("http://example.org/x/y/z", rel_str)?
+    validate_iri(resolved)?
+    assert resolved.starts_with("http://example.org/")
+    assert !resolved.contains("/./")
+    assert !resolved.contains("/../")
+}

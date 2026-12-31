@@ -1,0 +1,335 @@
+/// Low-level SIMD-accelerated byte scanners shared by N-Triples, N-Quads, Turtle, and TriG parsers.
+/// Uses `std.bytes.find_byte*` to skip unescaped runs in chunks and `std.text.Builder` only on escape paths.
+namespace rdf_turtle
+
+/// Decode one backslash escape at `data[pos] == '\\'`.
+/// Returns `(next_pos, codepoint)`. If `allow_echar` is false (inside `<IRI>`), only `\u` and `\U` are valid.
+priv fn scan_escape(data: [u8], pos: u64, allow_echar: bool) -> (u64, u32) fails { RdfError } {
+    let n: u64 = data.len()
+    if pos + 1u64 >= n {
+        fail .InvalidEscape { at: pos }
+    }
+    let esc: u8 = data[pos + 1u64]
+    if esc == 117u8 {
+        // \uXXXX
+        let cp: u32 = decode_hex_scalar(data, pos + 2u64, 4u64, pos)?
+        return (pos + 6u64, cp)
+    }
+    if esc == 85u8 {
+        // \UXXXXXXXX
+        let cp: u32 = decode_hex_scalar(data, pos + 2u64, 8u64, pos)?
+        return (pos + 10u64, cp)
+    }
+    if !allow_echar {
+        fail .InvalidEscape { at: pos }
+    }
+    if esc == 110u8 { return (pos + 2u64, 10u32) }   // \n
+    if esc == 114u8 { return (pos + 2u64, 13u32) }   // \r
+    if esc == 116u8 { return (pos + 2u64, 9u32) }    // \t
+    if esc == 98u8 { return (pos + 2u64, 8u32) }     // \b
+    if esc == 102u8 { return (pos + 2u64, 12u32) }   // \f
+    if esc == 34u8 { return (pos + 2u64, 34u32) }    // \"
+    if esc == 39u8 { return (pos + 2u64, 39u32) }    // \'
+    if esc == 92u8 { return (pos + 2u64, 92u32) }    // \\
+    fail .InvalidEscape { at: pos }
+}
+
+/// Scan `<...>` starting at `pos` (`data[pos] == '<'`).
+/// Returns `(next_pos_after_gt, used_scratch)`.
+/// When `used_scratch == false`, the raw IRI bytes are `data[(pos + 1u64)..(next_pos - 1u64)]`.
+/// When `used_scratch == true`, the unescaped IRI bytes are in `scratch.view_of()`.
+priv fn scan_iriref(data: [u8], pos: u64, mut scratch: std.text.Builder) -> (u64, bool) fails { RdfError } {
+    let n: u64 = data.len()
+    let start: u64 = pos + 1u64
+    let hit: u64 = std.bytes.find_byte2(data, start, n, 62u8, 92u8)
+    if hit >= n {
+        fail .UnclosedIri { at: pos }
+    }
+    if data[hit] == 62u8 {
+        return (hit + 1u64, false)
+    }
+
+    // Slow path: IRI contains \u / \U escapes
+    scratch.clear()
+    let cur: u64 = start
+    let h: u64 = hit
+    while true {
+        if h > cur {
+            let chunk: [u8] = data[cur..h]
+            try {
+                scratch.push_utf8(chunk)?
+            } catch {
+                _ => fail .InvalidUtf8 { at: cur },
+            }
+        }
+        if data[h] == 62u8 {
+            return (h + 1u64, true)
+        }
+        // Reject raw control/space before escape is handled during IRI validation; here decode UCHAR
+        let (after_esc, cp) = scan_escape(data, h, false)?
+        // W3C Turtle [18]: escaped chars inside IRIREF still cannot be forbidden IRIREF chars (checked in IRI validator)
+        if cp <= 0x20u32 || cp == 60u32 || cp == 62u32 || cp == 34u32 || cp == 123u32 || cp == 125u32 || cp == 124u32 || cp == 94u32 || cp == 96u32 || cp == 92u32 {
+            fail .InvalidIri { at: h, reason: "escaped forbidden character in IRIREF" }
+        }
+        let _ = scratch.push_scalar(cp)
+        cur = after_esc
+        h = std.bytes.find_byte2(data, cur, n, 62u8, 92u8)
+        if h >= n {
+            fail .UnclosedIri { at: pos }
+        }
+    }
+    (n, true)
+}
+
+/// Scan a single-line string literal (`"..."` or `'...'`) starting at `pos` (`data[pos] == delim`).
+/// Returns `(next_pos_after_delim, value_str)`.
+priv fn scan_short_string(
+    data: [u8],
+    pos: u64,
+    delim: u8,
+    lenient: bool,
+    mut scratch: std.text.Builder,
+) -> (u64, str) fails { RdfError } {
+    let n: u64 = data.len()
+    let start: u64 = pos + 1u64
+    let hit: u64 = std.bytes.find_byte3(data, start, n, delim, 92u8, 10u8)
+    if hit >= n {
+        fail .UnclosedString { at: pos }
+    }
+    if !lenient {
+        let cr: u64 = std.bytes.find_byte(data, start, hit, 13u8)
+        if cr < hit {
+            fail .UnclosedString { at: cr }
+        }
+    }
+    let b: u8 = data[hit]
+    if b == delim {
+        let s: str = try {
+            std.bytes.to_str(data[start..hit])?
+        } catch {
+            _ => fail .InvalidUtf8 { at: start },
+        }
+        return (hit + 1u64, s)
+    }
+    if b == 10u8 {
+        if !lenient {
+            fail .UnclosedString { at: hit }
+        }
+    }
+
+    // Slow path: string contains escapes (or '\n' in lenient mode)
+    scratch.clear()
+    let cur: u64 = start
+    let h: u64 = hit
+    while true {
+        if !lenient {
+            let cr2: u64 = std.bytes.find_byte(data, cur, h, 13u8)
+            if cr2 < h {
+                fail .UnclosedString { at: cr2 }
+            }
+        }
+        if h > cur {
+            try {
+                scratch.push_utf8(data[cur..h])?
+            } catch {
+                _ => fail .InvalidUtf8 { at: cur },
+            }
+        }
+        let ch: u8 = data[h]
+        if ch == delim {
+            return (h + 1u64, scratch.to_str())
+        }
+        if ch == 10u8 {
+            if !lenient {
+                fail .UnclosedString { at: h }
+            }
+            scratch.push_byte(10u8)
+            cur = h + 1u64
+        } else {
+            let (after_esc, cp) = scan_escape(data, h, true)?
+            let _ = scratch.push_scalar(cp)
+            cur = after_esc
+        }
+        h = std.bytes.find_byte3(data, cur, n, delim, 92u8, 10u8)
+        if h >= n {
+            fail .UnclosedString { at: pos }
+        }
+    }
+    (n, "")
+}
+
+/// Scan a long multi-line string literal (`"""..."""` or `'''...'''`) starting at `pos`.
+/// Returns `(next_pos_after_closing_triple, value_str)`.
+priv fn scan_long_string(
+    data: [u8],
+    pos: u64,
+    delim: u8,
+    mut scratch: std.text.Builder,
+) -> (u64, str) fails { RdfError } {
+    let n: u64 = data.len()
+    let start: u64 = pos + 3u64
+    let hit: u64 = std.bytes.find_byte2(data, start, n, delim, 92u8)
+    if hit >= n {
+        fail .UnclosedString { at: pos }
+    }
+    if data[hit] == delim && hit + 2u64 < n && data[hit + 1u64] == delim && data[hit + 2u64] == delim {
+        // Check if followed by 4th/5th quote: Turtle allows up to 2 quotes immediately before closing """
+        if hit + 3u64 >= n || data[hit + 3u64] != delim {
+            let s: str = try {
+                std.bytes.to_str(data[start..hit])?
+            } catch {
+                _ => fail .InvalidUtf8 { at: start },
+            }
+            return (hit + 3u64, s)
+        }
+    }
+
+    // Slow path: escapes or embedded quotes
+    scratch.clear()
+    let cur: u64 = start
+    let h: u64 = hit
+    while true {
+        if h > cur {
+            try {
+                scratch.push_utf8(data[cur..h])?
+            } catch {
+                _ => fail .InvalidUtf8 { at: cur },
+            }
+        }
+        if data[h] == delim {
+            // Count consecutive delimiter quotes
+            let q: u64 = h
+            while q < n && data[q] == delim {
+                q += 1u64
+            }
+            let run: u64 = q - h
+            if run >= 3u64 {
+                if run > 5u64 {
+                    fail .UnclosedString { at: h }
+                }
+                // Extra 1 or 2 quotes belong to the string content; last 3 close the literal
+                let extra: u64 = run - 3u64
+                let k: u64 = 0u64
+                while k < extra {
+                    scratch.push_byte(delim)
+                    k += 1u64
+                }
+                return (q, scratch.to_str())
+            }
+            // 1 or 2 embedded quotes
+            let k2: u64 = 0u64
+            while k2 < run {
+                scratch.push_byte(delim)
+                k2 += 1u64
+            }
+            cur = q
+        } else {
+            let (after_esc, cp) = scan_escape(data, h, true)?
+            let _ = scratch.push_scalar(cp)
+            cur = after_esc
+        }
+        h = std.bytes.find_byte2(data, cur, n, delim, 92u8)
+        if h >= n {
+            fail .UnclosedString { at: pos }
+        }
+    }
+    (n, "")
+}
+
+/// Scan a `BLANK_NODE_LABEL` after `_:` starting at `start`.
+/// Returns `end` (exclusive, with any trailing `.` excluded).
+priv fn scan_bnode_label_end(data: [u8], start: u64) -> u64 fails { RdfError } {
+    let n: u64 = data.len()
+    if start >= n {
+        fail .InvalidBlankNodeLabel { at: start }
+    }
+    let i: u64 = start
+    let b0: u8 = data[i]
+    if b0 < 128u8 {
+        if (LUT_CHAR[b0.to_u64()] & (F_PN_U | F_DIGIT)) == 0u8 {
+            fail .InvalidBlankNodeLabel { at: i }
+        }
+        i += 1u64
+    } else {
+        let (c0, w0) = decode_utf8(data, i)?
+        if !is_pn_chars_u(c0) {
+            fail .InvalidBlankNodeLabel { at: i }
+        }
+        i += w0
+    }
+
+    while i < n {
+        let b: u8 = data[i]
+        if b < 128u8 {
+            if (LUT_CHAR[b.to_u64()] & F_PN_CHAR) != 0u8 || b == 46u8 {
+                i += 1u64
+            } else {
+                break
+            }
+        } else {
+            let (cp, w) = decode_utf8(data, i)?
+            if is_pn_chars(cp) {
+                i += w
+            } else {
+                break
+            }
+        }
+    }
+    while i > start && data[i - 1u64] == 46u8 {
+        i -= 1u64
+    }
+    if i == start {
+        fail .InvalidBlankNodeLabel { at: start }
+    }
+    i
+}
+
+/// Scan `@lang` starting at `at_pos` (`data[at_pos] == '@'`).
+/// Returns `(next_pos, normalized_lowercase_lang)`.
+priv fn scan_lang_tag(data: [u8], at_pos: u64, lenient: bool) -> (u64, str) fails { RdfError } {
+    let n: u64 = data.len()
+    let start: u64 = at_pos + 1u64
+    let i: u64 = start
+    // Scan `[a-zA-Z0-9-]` bytes
+    while i < n {
+        let b: u8 = data[i]
+        if is_ascii_alnum(b) || b == 45u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i == start {
+        fail .InvalidLanguageTag { at: at_pos }
+    }
+    if lenient {
+        let raw: [u8] = data[start..i]
+        let out: std.text.Builder = std.text.Builder.with_capacity(raw.len())
+        let k: u64 = 0u64
+        while k < raw.len() {
+            let lb: u8 = LUT_LOWER[raw[k].to_u64()] & 127u8
+            out.push_byte(lb)
+            k += 1u64
+        }
+        return (i, out.finish())
+    }
+    let norm: str = normalize_language_tag(data[start..i], start)?
+    (i, norm)
+}
+
+/// Validate an absolute IRI byte slice (already unescaped) and return an owned `NamedNode`.
+priv fn make_absolute_named_node(
+    iri_bytes: [u8],
+    err_at: u64,
+    lenient: bool,
+) -> NamedNode fails { RdfError } {
+    if !lenient {
+        let _ = parse_iri_ref_bytes(iri_bytes, err_at, true)?
+    }
+    let s: str = try {
+        std.bytes.to_str(iri_bytes)?
+    } catch {
+        _ => fail .InvalidUtf8 { at: err_at },
+    }
+    NamedNode.new_unchecked(move s)
+}

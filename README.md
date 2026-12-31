@@ -1,0 +1,106 @@
+# `rdf_turtle` — Pure Blood W3C RDF 1.1 Turtle, TriG, N-Triples, N-Quads & RDF-star
+
+Zero-dependency, `caps: []`, `0 unsafe`, freestanding `wasm32-unknown-unknown`-compatible parser, RFC 3986 / RFC 3987 IRI resolver, and canonical serializer for the W3C RDF 1.1 terse serialization family in **Blood `v0.0.26`**.
+
+## Highlights
+
+- **100% Pure Blood:** `caps: []`, `0 unsafe`, `0 extern service`, zero external dependencies (only `std`), zero disk/network I/O, `0` host imports on `wasm32-unknown-unknown`.
+- **Designed for Throughput:**
+  - Direct `[u8]` slice scanning with `const` 256-byte ASCII lookup tables and SIMD `std.bytes.find_byte*` fast paths for unescaped strings, IRIs, and `#` comments.
+  - Flat iterative nesting stack (`MAX_DEPTH = 128`) for `[ ... ]` blank node property lists and `( ... )` RDF collections — zero recursion overhead, exact `oxttl` emission order.
+  - Streaming borrow callbacks (`parse_turtle_each`, `parse_trig_each`, `parse_ntriples_each`, `parse_nquads_each`) reuse subject and predicate across `;` and `,` lists with zero clones.
+  - Hybrid prefix map: linear scan with length/first-byte filter up to 16 prefixes, upgrading automatically to HashDoS-safe `std.SecureMap` (SipHash-1-3).
+  - Zero-allocation built-in XSD literal variants (`string`, `boolean`, `integer`, `decimal`, `double`) and zero-allocation `a` (`rdf:type`) / `rdf:first` / `rdf:rest` / `rdf:nil` handling.
+
+## Installation
+
+Add `rdf_turtle` to your `package.blood` (with `caps: []`):
+
+```blood
+Package {
+    name: "my_app"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "rdf_turtle", caps: [] }
+    ]
+}
+```
+
+## Quick Start
+
+### Parsing Turtle 1.1
+
+```blood
+namespace example
+
+pub fn count_people(doc: [u8]) -> u64 fails { rdf_turtle.RdfError } {
+    let count: u64 = 0u64
+    rdf_turtle.parse_turtle_each(doc, rdf_turtle.ParseOptions.default()) { _s, p, o =>
+        if p.iri == rdf_turtle.RDF_TYPE && o == rdf_turtle.Term.named_unchecked("http://schema.org/Person") {
+            count += 1u64
+        }
+    }?
+    count
+}
+```
+
+### Parsing TriG 1.1, N-Triples, N-Quads & RDF-star
+
+```blood
+let triples: Vec<rdf_turtle.Triple> = rdf_turtle.parse_turtle(ttl_bytes)?
+let quads: Vec<rdf_turtle.Quad> = rdf_turtle.parse_trig(trig_bytes)?
+let nt_triples: Vec<rdf_turtle.Triple> = rdf_turtle.parse_ntriples(nt_bytes)?
+let nq_quads: Vec<rdf_turtle.Quad> = rdf_turtle.parse_nquads(nq_bytes)?
+
+// Enable RDF-star quoted triples (`<< s p o >>`)
+let star_triples: Vec<rdf_turtle.Triple> =
+    rdf_turtle.parse_turtle_with(star_bytes, rdf_turtle.ParseOptions.with_rdf_star())?
+```
+
+### RFC 3986 Relative IRI Resolution
+
+```blood
+let resolved: str = rdf_turtle.resolve_iri("http://a/b/c/d;p?q", "../g")?
+// -> "http://a/b/g"
+```
+
+### Canonical Serialization
+
+```blood
+let nt: str = rdf_turtle.to_ntriples(triples.view_of())
+let nq: str = rdf_turtle.to_nquads(quads.view_of())
+
+let wopts: rdf_turtle.TurtleWriteOptions = rdf_turtle.TurtleWriteOptions {
+    prefixes: [("schema", "http://schema.org/"), ("ex", "http://example.org/")],
+    base_iri: .None,
+    group_by_subject: true,
+    abbreviate_rdf_type: true,
+}
+let ttl: str = rdf_turtle.to_turtle(triples.view_of(), wopts)
+let trig: str = rdf_turtle.to_trig(quads.view_of(), wopts)
+```
+
+## Parity & Coverage vs `oxttl` / `oxrdf`
+
+| Feature | `rdf_turtle` v0.1.0 | `oxttl` 0.2.6 / `oxrdf` 0.3.6 | Notes |
+|---|---|---|---|
+| W3C RDF 1.1 N-Triples parser & serializer | Full | Full | Strict line grammar, escapes `\t\b\n\r\f\"\'\\\u\U`, comments |
+| W3C RDF 1.1 N-Quads parser & serializer | Full | Full | Default, named IRI, and blank node graph names |
+| W3C RDF 1.1 Turtle parser & serializer | Full | Full | `@prefix`/`PREFIX`, `@base`/`BASE`, `a`, `;`, `,`, `[...]`, `(...)`, numbers, booleans, `'...'`/`"..."`/`'''...'''`/`"""..."""`, `PN_LOCAL` escapes |
+| W3C RDF 1.1 TriG parser & serializer | Full | Full | `GRAPH`, `<g> { }`, `_:b { }`, `[] { }`, `{ }`, top-level default triples |
+| RFC 3986 / 3987 IRI validation & §5.2 resolution | Full | Full (via `oxiri`) | All 42 RFC 3986 §5.4 normal & abnormal vectors verified |
+| BCP-47 language tag validation & lowercasing | Full | Full (via `oxilangtag`) | Lowercase normalization + subtag rules |
+| RDF-star quoted triples `<< s p o >>` | Full (`rdf_star: true`) | RDF 1.2 feature (`rdf-12`) | Subject/object + nested up to `max_depth` |
+| Freestanding `wasm32-unknown-unknown` (`0` host imports) | **Yes** | No (`oxrdf` pulls `rand`/`getrandom`) | Deterministic collision-free blank nodes without OS RNG |
+| Streaming chunked `Read`/async I/O & N3 formulas | Not in v0.1.0 | Yes | Slice-based streaming callback (`*_each`) provided for pure `caps: []` |
+| RDF 1.2 directional language tags (`@ar--rtl`) & annotation `{| ... |}` | Not in v0.1.0 | Behind `rdf-12` feature | Planned for future release |
+
+## Known Limitations
+
+- `rdf_turtle` operates strictly on in-memory `[u8]` slices (no file/socket streaming readers) to preserve `caps: []` purity and freestanding WASM32 portability.
+- Notation3 (N3) formulas/variables (`?x`, `=>`) and RDF 1.2 directional language tags (`--ltr`/`--rtl`) / annotation blocks (`{| ... |}`) are out of scope for `v0.1.0`.
+
+## Credits & License
+
+Inspired by [Oxigraph](https://github.com/oxigraph/oxigraph) (`oxttl` and `oxrdf`, MIT OR Apache-2.0) and the W3C RDF 1.1 specifications. See `NOTICE.md` for full attributions and `LICENSE` (MIT).

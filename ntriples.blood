@@ -1,0 +1,286 @@
+/// Fast line-oriented W3C RDF 1.1 N-Triples & N-Quads parser (with optional RDF-star quoted triples).
+/// Operates directly on `[u8]` with SIMD scanning and zero-copy fast paths.
+namespace rdf_turtle
+
+/// Skip horizontal whitespace (`' '` and `'\t'`) within an N-Triples / N-Quads line.
+@inline
+priv fn skip_nt_hws(data: [u8], pos: u64) -> u64 {
+    let n: u64 = data.len()
+    let p: u64 = pos
+    while p < n {
+        let b: u8 = data[p]
+        if b == 32u8 || b == 9u8 {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    p
+}
+
+/// Parse an absolute `<IRI>` in N-Triples / N-Quads.
+priv fn nt_parse_iri(
+    data: [u8],
+    pos: u64,
+    lenient: bool,
+    mut scratch: std.text.Builder,
+) -> (u64, NamedNode) fails { RdfError } {
+    if pos >= data.len() || data[pos] != 60u8 {
+        fail .UnexpectedToken { at: pos, expected: "IRIREF '<...>'" }
+    }
+    let (next_pos, used_scratch) = scan_iriref(data, pos, mut scratch)?
+    let node: NamedNode = if used_scratch {
+        make_absolute_named_node(scratch.view_of(), pos, lenient)?
+    } else {
+        make_absolute_named_node(data[(pos + 1u64)..(next_pos - 1u64)], pos, lenient)?
+    }
+    (next_pos, node)
+}
+
+/// Parse a `_:label` blank node in N-Triples / N-Quads.
+priv fn nt_parse_bnode(data: [u8], pos: u64) -> (u64, BlankNode) fails { RdfError } {
+    let n: u64 = data.len()
+    if pos + 2u64 > n || data[pos] != 95u8 || data[pos + 1u64] != 58u8 {
+        fail .InvalidBlankNodeLabel { at: pos }
+    }
+    let end: u64 = scan_bnode_label_end(data, pos + 2u64)?
+    let id: str = try {
+        std.bytes.to_str(data[(pos + 2u64)..end])?
+    } catch {
+        _ => fail .InvalidUtf8 { at: pos + 2u64 },
+    }
+    (end, BlankNode.new_unchecked(move id))
+}
+
+/// Parse an RDF-star quoted triple `<< s p o >>` in N-Triples / N-Quads.
+priv fn nt_parse_quoted(
+    data: [u8],
+    pos: u64,
+    opts: ParseOptions,
+    depth: u64,
+    mut scratch: std.text.Builder,
+) -> (u64, QuotedTriple) fails { RdfError } {
+    if !opts.rdf_star {
+        fail .RdfStarDisabled { at: pos }
+    }
+    if depth >= opts.max_depth {
+        fail .MaxDepthExceeded { at: pos, max_depth: opts.max_depth }
+    }
+    let p: u64 = skip_nt_hws(data, pos + 2u64)
+    let (p1, subj) = nt_parse_subject(data, p, opts, depth + 1u64, mut scratch)?
+    let p2: u64 = skip_nt_hws(data, p1)
+    let (p3, pred) = nt_parse_iri(data, p2, opts.lenient, mut scratch)?
+    let p4: u64 = skip_nt_hws(data, p3)
+    let (p5, obj) = nt_parse_object(data, p4, opts, depth + 1u64, mut scratch)?
+    let p6: u64 = skip_nt_hws(data, p5)
+    if p6 + 1u64 >= data.len() || data[p6] != 62u8 || data[p6 + 1u64] != 62u8 {
+        fail .UnexpectedToken { at: p6, expected: "'>>'" }
+    }
+    (p6 + 2u64, QuotedTriple { subject: subj, predicate: pred, object: obj })
+}
+
+/// Parse an N-Triples / N-Quads subject (`<IRI>`, `_:bnode`, or RDF-star `<< ... >>`).
+priv fn nt_parse_subject(
+    data: [u8],
+    pos: u64,
+    opts: ParseOptions,
+    depth: u64,
+    mut scratch: std.text.Builder,
+) -> (u64, Subject) fails { RdfError } {
+    let n: u64 = data.len()
+    if pos >= n {
+        fail .UnexpectedEof { at: pos }
+    }
+    let b: u8 = data[pos]
+    if b == 60u8 {
+        if pos + 1u64 < n && data[pos + 1u64] == 60u8 {
+            let (next_pos, qt) = nt_parse_quoted(data, pos, opts, depth, mut scratch)?
+            return (next_pos, Subject.quoted(move qt))
+        }
+        let (next_pos, iri) = nt_parse_iri(data, pos, opts.lenient, mut scratch)?
+        return (next_pos, .Named(move iri))
+    }
+    if b == 95u8 {
+        let (next_pos, bn) = nt_parse_bnode(data, pos)?
+        return (next_pos, .Blank(move bn))
+    }
+    fail .UnexpectedToken { at: pos, expected: "N-Triples subject (IRI or blank node)" }
+}
+
+/// Parse an N-Triples / N-Quads object (`<IRI>`, `_:bnode`, `"literal"`, or RDF-star `<< ... >>`).
+priv fn nt_parse_object(
+    data: [u8],
+    pos: u64,
+    opts: ParseOptions,
+    depth: u64,
+    mut scratch: std.text.Builder,
+) -> (u64, Term) fails { RdfError } {
+    let n: u64 = data.len()
+    if pos >= n {
+        fail .UnexpectedEof { at: pos }
+    }
+    let b: u8 = data[pos]
+    if b == 60u8 {
+        if pos + 1u64 < n && data[pos + 1u64] == 60u8 {
+            let (next_pos, qt) = nt_parse_quoted(data, pos, opts, depth, mut scratch)?
+            return (next_pos, Term.quoted(move qt))
+        }
+        let (next_pos, iri) = nt_parse_iri(data, pos, opts.lenient, mut scratch)?
+        return (next_pos, .Named(move iri))
+    }
+    if b == 95u8 {
+        let (next_pos, bn) = nt_parse_bnode(data, pos)?
+        return (next_pos, .Blank(move bn))
+    }
+    if b == 34u8 {
+        let (after_str, val) = scan_short_string(data, pos, 34u8, opts.lenient, mut scratch)?
+        let p: u64 = after_str
+        if p < n && data[p] == 64u8 {
+            let (after_lang, lang) = scan_lang_tag(data, p, opts.lenient)?
+            return (after_lang, .Literal(Literal.lang_unchecked(move val, move lang)))
+        }
+        if p + 1u64 < n && data[p] == 94u8 && data[p + 1u64] == 94u8 {
+            let (after_dt, dt_node) = nt_parse_iri(data, p + 2u64, opts.lenient, mut scratch)?
+            if !opts.lenient && dt_node.iri == RDF_LANG_STRING {
+                fail .InvalidLiteralDatatype { at: p + 2u64 }
+            }
+            return (after_dt, .Literal(Literal.typed_unchecked(move val, move dt_node.iri)))
+        }
+        return (p, .Literal(Literal.simple(move val)))
+    }
+    fail .UnexpectedToken { at: pos, expected: "N-Triples object (IRI, blank node, or literal)" }
+}
+
+/// Core streaming N-Triples / N-Quads line parser.
+priv fn parse_line_format_each(
+    input: [u8],
+    allow_graph: bool,
+    opts: ParseOptions,
+    on_quad: (Subject, NamedNode, Term, GraphName) -> (),
+) fails { RdfError } {
+    let n: u64 = input.len()
+    let scratch: std.text.Builder = std.text.Builder.with_capacity(128u64)
+    let pos: u64 = 0u64
+
+    while pos < n {
+        pos = skip_nt_hws(input, pos)
+        if pos >= n {
+            break
+        }
+        let b: u8 = input[pos]
+        if b == 10u8 {
+            pos += 1u64
+            continue
+        }
+        if b == 13u8 {
+            pos += 1u64
+            if pos < n && input[pos] == 10u8 {
+                pos += 1u64
+            }
+            continue
+        }
+        if b == 35u8 {
+            pos = std.bytes.find_byte(input, pos + 1u64, n, 10u8)
+            continue
+        }
+
+        // Parse statement: subject predicate object [graph] '.'
+        let (p1, subj) = nt_parse_subject(input, pos, opts, 0u64, mut scratch)?
+        let p2: u64 = skip_nt_hws(input, p1)
+        let (p3, pred) = nt_parse_iri(input, p2, opts.lenient, mut scratch)?
+        let p4: u64 = skip_nt_hws(input, p3)
+        let (p5, obj) = nt_parse_object(input, p4, opts, 0u64, mut scratch)?
+        let p6: u64 = skip_nt_hws(input, p5)
+
+        let graph: GraphName = .DefaultGraph
+        let dot_pos: u64 = p6
+        if allow_graph && p6 < n && input[p6] != 46u8 {
+            let gb: u8 = input[p6]
+            if gb == 60u8 {
+                let (p7, g_iri) = nt_parse_iri(input, p6, opts.lenient, mut scratch)?
+                graph = .Named(move g_iri)
+                dot_pos = skip_nt_hws(input, p7)
+            } else if gb == 95u8 {
+                let (p7, g_bn) = nt_parse_bnode(input, p6)?
+                graph = .Blank(move g_bn)
+                dot_pos = skip_nt_hws(input, p7)
+            } else {
+                fail .UnexpectedToken { at: p6, expected: "graph name or '.'" }
+            }
+        }
+
+        if dot_pos >= n || input[dot_pos] != 46u8 {
+            fail .UnexpectedToken { at: dot_pos, expected: "'.'" }
+        }
+        on_quad(subj, pred, obj, graph)
+
+        // After '.', only horizontal whitespace, optional '# comment', and EOL/EOF are allowed
+        let tail: u64 = skip_nt_hws(input, dot_pos + 1u64)
+        if tail >= n {
+            break
+        }
+        let tb: u8 = input[tail]
+        if tb == 35u8 {
+            pos = std.bytes.find_byte(input, tail + 1u64, n, 10u8)
+        } else if tb == 10u8 {
+            pos = tail + 1u64
+        } else if tb == 13u8 {
+            pos = tail + 1u64
+            if pos < n && input[pos] == 10u8 {
+                pos += 1u64
+            }
+        } else {
+            fail .TrailingContent { at: tail }
+        }
+    }
+}
+
+/// Stream-parse W3C RDF 1.1 N-Triples, invoking `on_triple` with borrowed `(subject, predicate, object)`.
+pub fn parse_ntriples_each(
+    input: [u8],
+    opts: ParseOptions,
+    on_triple: (Subject, NamedNode, Term) -> (),
+) fails { RdfError } {
+    parse_line_format_each(input, false, opts) { s, p, o, _g =>
+        on_triple(s, p, o)
+    }?
+}
+
+/// Parse W3C RDF 1.1 N-Triples with explicit `ParseOptions` into a `Vec<Triple>`.
+pub fn parse_ntriples_with(input: [u8], opts: ParseOptions) -> Vec<Triple> fails { RdfError } {
+    let est: u64 = input.len() / 64u64
+    let out: Vec<Triple> = Vec.with_capacity<Triple>(est)
+    parse_ntriples_each(input, opts) { s, p, o =>
+        out.push(Triple.new(s.clone(), p.clone(), o.clone()))
+    }?
+    out
+}
+
+/// Parse W3C RDF 1.1 N-Triples with default strict options into a `Vec<Triple>`.
+pub fn parse_ntriples(input: [u8]) -> Vec<Triple> fails { RdfError } {
+    parse_ntriples_with(input, ParseOptions.default())?
+}
+
+/// Stream-parse W3C RDF 1.1 N-Quads, invoking `on_quad` with borrowed `(subject, predicate, object, graph)`.
+pub fn parse_nquads_each(
+    input: [u8],
+    opts: ParseOptions,
+    on_quad: (Subject, NamedNode, Term, GraphName) -> (),
+) fails { RdfError } {
+    parse_line_format_each(input, true, opts, on_quad)?
+}
+
+/// Parse W3C RDF 1.1 N-Quads with explicit `ParseOptions` into a `Vec<Quad>`.
+pub fn parse_nquads_with(input: [u8], opts: ParseOptions) -> Vec<Quad> fails { RdfError } {
+    let est: u64 = input.len() / 80u64
+    let out: Vec<Quad> = Vec.with_capacity<Quad>(est)
+    parse_nquads_each(input, opts) { s, p, o, g =>
+        out.push(Quad.new(s.clone(), p.clone(), o.clone(), g.clone()))
+    }?
+    out
+}
+
+/// Parse W3C RDF 1.1 N-Quads with default strict options into a `Vec<Quad>`.
+pub fn parse_nquads(input: [u8]) -> Vec<Quad> fails { RdfError } {
+    parse_nquads_with(input, ParseOptions.default())?
+}

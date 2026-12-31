@@ -1,0 +1,294 @@
+/// Comprehensive W3C RDF 1.1 Turtle, TriG, and RDF-star parser tests,
+/// including exact `oxttl` triple emission order verification.
+namespace rdf_turtle
+
+test "turtle: @prefix, PREFIX, @base, BASE, relative IRIs, a, ;, ," {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("@base <http://example.org/kb/> .\n")
+    b.push_str("@prefix schema: <http://schema.org/> .\n")
+    b.push_str("PREFIX : <http://example.org/ns#>\n")
+    b.push_str("BASE <http://example.org/entities/>\n")
+    b.push_str("<Q42> a schema:Person, :Author ;\n")
+    b.push_str("    schema:name \"Douglas Adams\"@en-GB, 'Douglas Noël Adams'@FR ;\n")
+    b.push_str("    :age 42 ;\n")
+    b.push_str("    :height 1.96 ;\n")
+    b.push_str("    :score 1.5e2 ;\n")
+    b.push_str("    :active true ;\n")
+    b.push_str("    :retired false ; ;\n")
+    b.push_str("    <../rel/item> <sub/leaf> ; .\n")
+    let doc: str = b.finish()
+
+    let triples: Vec<Triple> = parse_turtle(doc)?
+    assert triples.len() == 10u64
+
+    let q42: Subject = Subject.named_unchecked("http://example.org/entities/Q42")
+    assert triples[0u64] == Triple.new(q42.clone(), NamedNode.new_unchecked(RDF_TYPE.clone()), Term.named_unchecked("http://schema.org/Person"))
+    assert triples[1u64] == Triple.new(q42.clone(), NamedNode.new_unchecked(RDF_TYPE.clone()), Term.named_unchecked("http://example.org/ns#Author"))
+    assert triples[2u64].object == .Literal(Literal.lang_unchecked("Douglas Adams", "en-gb"))
+    assert triples[3u64].object == .Literal(Literal.lang_unchecked("Douglas Noël Adams", "fr"))
+    assert triples[4u64].object == .Literal(Literal.integer("42"))
+    assert triples[5u64].object == .Literal(Literal.decimal("1.96"))
+    assert triples[6u64].object == .Literal(Literal.double("1.5e2"))
+    assert triples[7u64].object == .Literal(Literal.boolean("true"))
+    assert triples[8u64].object == .Literal(Literal.boolean("false"))
+    assert triples[9u64].predicate == NamedNode.new_unchecked("http://example.org/rel/item")
+    assert triples[9u64].object == Term.named_unchecked("http://example.org/entities/sub/leaf")
+}
+
+test "turtle: numeric literal edge cases (12., .5, 12.e5, signed)" {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("@prefix : <http://ex.org/> .\n")
+    b.push_str(":s :i1 12.\n")
+    b.push_str(":s :i2 -0 .\n")
+    b.push_str(":s :i3 +99 .\n")
+    b.push_str(":s :d1 .5 .\n")
+    b.push_str(":s :d2 -.25 .\n")
+    b.push_str(":s :e1 12.e5 .\n")
+    b.push_str(":s :e2 .5E-2 .\n")
+    b.push_str(":s :e3 +4e+1.\n")
+    let doc: str = b.finish()
+
+    let triples: Vec<Triple> = parse_turtle(doc)?
+    assert triples.len() == 8u64
+    assert triples[0u64].object == .Literal(Literal.integer("12"))
+    assert triples[1u64].object == .Literal(Literal.integer("-0"))
+    assert triples[2u64].object == .Literal(Literal.integer("+99"))
+    assert triples[3u64].object == .Literal(Literal.decimal(".5"))
+    assert triples[4u64].object == .Literal(Literal.decimal("-.25"))
+    assert triples[5u64].object == .Literal(Literal.double("12.e5"))
+    assert triples[6u64].object == .Literal(Literal.double(".5E-2"))
+    assert triples[7u64].object == .Literal(Literal.double("+4e+1"))
+}
+
+test "turtle: long strings with quotes, newlines, and escapes" {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("@prefix : <http://ex.org/> .\n")
+    b.push_str(":s :a \"\"\"line 1\n\"quoted\" and \"\"double\"\"\nline 3\"\"\" ;\n")
+    b.push_str("   :b '''single ' and '' inside\nwith \\t tab''' ;\n")
+    b.push_str("   :c \"\"\"\"leading and trailing\"\"\"\" ;\n")
+    b.push_str("   :d \"\"\"\"\"\" .\n")
+    let doc: str = b.finish()
+
+    let triples: Vec<Triple> = parse_turtle(doc)?
+    assert triples.len() == 4u64
+    assert triples[0u64].object == .Literal(Literal.simple("line 1\n\"quoted\" and \"\"double\"\"\nline 3"))
+    assert triples[1u64].object == .Literal(Literal.simple("single ' and '' inside\nwith \t tab"))
+    assert triples[2u64].object == .Literal(Literal.simple("\"leading and trailing\""))
+    assert triples[3u64].object == .Literal(Literal.simple(""))
+}
+
+test "turtle: PN_LOCAL escapes, trailing dot stripping, percent escapes, and >16 prefixes" {
+    let b: std.text.Builder = std.text.Builder.new()
+    for i in 0u64..19u64 {
+        b.push_str("@prefix p${i}: <http://ex.org/${i}/> .\n")
+    }
+    b.push_str("p0:a\\_b\\-c\\. p17:has\\/path p18:val%20ok.\n")
+    b.push_str("p1: p2:end\\. p3:plain.\n")
+    let doc: str = b.finish()
+
+    let triples: Vec<Triple> = parse_turtle(doc)?
+    assert triples.len() == 2u64
+    assert triples[0u64].subject == Subject.named_unchecked("http://ex.org/0/a_b-c.")
+    assert triples[0u64].predicate == NamedNode.new_unchecked("http://ex.org/17/has/path")
+    assert triples[0u64].object == Term.named_unchecked("http://ex.org/18/val%20ok")
+    assert triples[1u64].subject == Subject.named_unchecked("http://ex.org/1/")
+    assert triples[1u64].predicate == NamedNode.new_unchecked("http://ex.org/2/end.")
+    assert triples[1u64].object == Term.named_unchecked("http://ex.org/3/plain")
+}
+
+test "turtle: blank node property lists and collections match exact oxttl emission order" {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("@prefix : <http://ex.org/> .\n")
+    b.push_str(":s :knows [ a :Person ; :name \"Alice\" ] ;\n")
+    b.push_str("   :items ( [ :k 1 ] :x ) ;\n")
+    b.push_str("   :empty () ;\n")
+    b.push_str("   :anon [] .\n")
+    b.push_str("[ a :Standalone ; :tag \"ok\" ] .\n")
+    b.push_str("( :c1 :c2 ) :listProp \"yes\" .\n")
+    let doc: str = b.finish()
+
+    let triples: Vec<Triple> = parse_turtle(doc)?
+    assert triples.len() == 18u64
+
+    assert triples[0u64].predicate == NamedNode.new_unchecked(RDF_TYPE.clone())
+    assert triples[1u64].predicate == NamedNode.new_unchecked("http://ex.org/name")
+    assert triples[2u64].subject == Subject.named_unchecked("http://ex.org/s")
+    assert triples[2u64].predicate == NamedNode.new_unchecked("http://ex.org/knows")
+    assert triples[2u64].object == triples[0u64].subject.clone().into_term()
+
+    assert triples[3u64].subject == Subject.named_unchecked("http://ex.org/s")
+    assert triples[3u64].predicate == NamedNode.new_unchecked("http://ex.org/items")
+    assert triples[4u64].predicate == NamedNode.new_unchecked("http://ex.org/k")
+    assert triples[5u64].predicate == NamedNode.new_unchecked(RDF_FIRST.clone())
+    assert triples[5u64].object == triples[4u64].subject.clone().into_term()
+    assert triples[5u64].subject.clone().into_term() == triples[3u64].object
+    assert triples[6u64].predicate == NamedNode.new_unchecked(RDF_REST.clone())
+    assert triples[7u64].predicate == NamedNode.new_unchecked(RDF_FIRST.clone())
+    assert triples[7u64].object == Term.named_unchecked("http://ex.org/x")
+    assert triples[8u64].predicate == NamedNode.new_unchecked(RDF_REST.clone())
+    assert triples[8u64].object == Term.named_unchecked(RDF_NIL.clone())
+
+    assert triples[9u64].object == Term.named_unchecked(RDF_NIL.clone())
+    assert triples[10u64].object is .Blank(_)
+    assert triples[11u64].predicate == NamedNode.new_unchecked(RDF_TYPE.clone())
+    assert triples[12u64].subject == triples[11u64].subject
+
+    assert triples[13u64].predicate == NamedNode.new_unchecked(RDF_FIRST.clone())
+    assert triples[14u64].predicate == NamedNode.new_unchecked(RDF_REST.clone())
+    assert triples[15u64].predicate == NamedNode.new_unchecked(RDF_FIRST.clone())
+    assert triples[16u64].object == Term.named_unchecked(RDF_NIL.clone())
+    assert triples[17u64].subject == triples[13u64].subject
+    assert triples[17u64].predicate == NamedNode.new_unchecked("http://ex.org/listProp")
+}
+
+test "turtle: explicit blank node label collision avoidance with synthetic g0" {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("@prefix : <http://ex.org/> .\n")
+    b.push_str("_:g0 :a \"explicit\" .\n")
+    b.push_str(":s :b [ :c \"anon\" ] .\n")
+    let doc: str = b.finish()
+
+    let triples: Vec<Triple> = parse_turtle(doc)?
+    assert triples.len() == 3u64
+    assert triples[0u64].subject == Subject.blank_unchecked("g0")
+    assert triples[1u64].subject != Subject.blank_unchecked("g0")
+}
+
+test "trig: top-level default, { }, GRAPH <g>, <g> { }, _:b { }, and [] { }" {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("@prefix : <http://ex.org/> .\n")
+    b.push_str(":s0 :p0 \"top\" .\n")
+    b.push_str("{ :s1 :p1 \"wrapped-default\" }\n")
+    b.push_str("GRAPH :g1 { :s2 :p2 \"graph-kw\" . :s2 :p3 7 }\n")
+    b.push_str(":g2 { :s3 :p4 \"bare-graph\" . }\n")
+    b.push_str("_:bg { :s4 :p5 \"bnode-graph\" }\n")
+    b.push_str("GRAPH [] { :s5 :p6 \"anon-graph\" }\n")
+    b.push_str(":emptyGraph { }\n")
+    let doc: str = b.finish()
+
+    let quads: Vec<Quad> = parse_trig(doc)?
+    assert quads.len() == 7u64
+    assert quads[0u64].graph == .DefaultGraph
+    assert quads[1u64].graph == .DefaultGraph
+    assert quads[2u64].graph == .Named(NamedNode.new_unchecked("http://ex.org/g1"))
+    assert quads[3u64].graph == .Named(NamedNode.new_unchecked("http://ex.org/g1"))
+    assert quads[4u64].graph == .Named(NamedNode.new_unchecked("http://ex.org/g2"))
+    assert quads[5u64].graph == .Blank(BlankNode.new_unchecked("bg"))
+    assert quads[6u64].graph is .Blank(_)
+}
+
+test "turtle & trig: RDF-star quoted triples (subject, object, nested)" {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("@prefix : <http://ex.org/> .\n")
+    b.push_str("<< :alice :knows :bob >> :source :wiki ;\n")
+    b.push_str("    :nested << << :a :b :c >> :d \"ok\"@en >> .\n")
+    let doc: str = b.finish()
+
+    let r_off: Result<Vec<Triple>, RdfError> = try parse_turtle(doc)
+    assert r_off.is_err()
+
+    let triples: Vec<Triple> = parse_turtle_with(doc, ParseOptions.with_rdf_star())?
+    assert triples.len() == 2u64
+    assert triples[0u64].subject is .Quoted(_)
+    assert triples[1u64].object is .Quoted(_)
+}
+
+test "turtle: max_depth limit and malformed syntax rejections" {
+    let opts: ParseOptions = ParseOptions {
+        base_iri: .None,
+        rdf_star: false,
+        lenient: false,
+        max_depth: 3u64,
+    }
+    let deep: str = "@prefix : <http://ex.org/> . :s :p [ :p [ :p [ :p [ :p 1 ] ] ] ] ."
+    let r_deep: Result<Vec<Triple>, RdfError> = try parse_turtle_with(deep, opts)
+    assert r_deep.is_err()
+
+    let bad_ttl: [str; 13] = [
+        "@PREFIX : <http://ex.org/> .",
+        "@BASE <http://ex.org/> .",
+        "@prefix ex.: <http://ex.org/> .",
+        "@prefix ex: <http://ex.org/>",
+        "PREFIX : <http://ex.org/> .",
+        "BASE <http://ex.org/> .",
+        "<rel> <http://ex.org/p> <http://ex.org/o> .",
+        "unknown:s <http://ex.org/p> <http://ex.org/o> .",
+        "[] .",
+        "() .",
+        "(<http://ex.org/a>) .",
+        "<http://ex.org/s> <http://ex.org/p> \"x\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString> .",
+        "<http://ex.org/s> <http://ex.org/p> 1e .",
+    ]
+    for doc in bad_ttl {
+        let r: Result<Vec<Triple>, RdfError> = try parse_turtle(doc)
+        assert r.is_err()
+    }
+}
+
+test "turtle: relative @base chaining, relative @prefix, and keyword-named prefixes" {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("@base <http://example.org/a/b/> .\n")
+    b.push_str("@base <../c/> .\n")
+    b.push_str("@prefix a: <ns/> .\n")
+    b.push_str("@prefix true: <bool/> .\n")
+    b.push_str("@prefix prefix: <kw/> .\n")
+    b.push_str("prefix:s a:p true:o ;\n")
+    b.push_str("    a <Type> ;\n")
+    b.push_str("    <rel> true .\n")
+    let doc: str = b.finish()
+
+    let triples: Vec<Triple> = parse_turtle(doc)?
+    assert triples.len() == 3u64
+    assert triples[0u64].subject == Subject.named_unchecked("http://example.org/a/c/kw/s")
+    assert triples[0u64].predicate == NamedNode.new_unchecked("http://example.org/a/c/ns/p")
+    assert triples[0u64].object == Term.named_unchecked("http://example.org/a/c/bool/o")
+    assert triples[1u64].predicate == NamedNode.new_unchecked(RDF_TYPE.clone())
+    assert triples[1u64].object == Term.named_unchecked("http://example.org/a/c/Type")
+    assert triples[2u64].predicate == NamedNode.new_unchecked("http://example.org/a/c/rel")
+    assert triples[2u64].object == .Literal(Literal.boolean("true"))
+}
+
+test "turtle: Unicode prefix names, local names, blank nodes with dots, and ParseOptions.with_base_iri" {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("@prefix café: <http://example.org/café/> .\n")
+    b.push_str("café:über <rel/item> _:b.1.2 .\n")
+    b.push_str("_:b.1.2 café:日本語 \"値\"@ja .\n")
+    let doc: str = b.finish()
+
+    let triples: Vec<Triple> = parse_turtle_with(doc, ParseOptions.with_base_iri("http://example.org/base/"))?
+    assert triples.len() == 2u64
+    assert triples[0u64].subject == Subject.named_unchecked("http://example.org/café/über")
+    assert triples[0u64].predicate == NamedNode.new_unchecked("http://example.org/base/rel/item")
+    assert triples[0u64].object == Term.blank_unchecked("b.1.2")
+    assert triples[1u64].predicate == NamedNode.new_unchecked("http://example.org/café/日本語")
+    assert triples[1u64].object == .Literal(Literal.lang_unchecked("値", "ja"))
+}
+
+test "model: validated constructors and RdfError.format" {
+    let nn: NamedNode = NamedNode.new("https://schema.org/Person")?
+    assert nn.as_str() == "https://schema.org/Person"
+    let bn: BlankNode = BlankNode.new("node_1.2")?
+    assert bn.as_str() == "node_1.2"
+    let lit_t: Literal = Literal.typed("2026-12-31", "http://www.w3.org/2001/XMLSchema#date")?
+    assert lit_t.value_view() == "2026-12-31"
+    assert lit_t.datatype() == "http://www.w3.org/2001/XMLSchema#date"
+    let lit_l: Literal = Literal.lang("Hello", "EN-US")?
+    assert lit_l.language() == .Some("en-us")
+    assert lit_l.datatype() == RDF_LANG_STRING
+
+    let bad_bn: Result<BlankNode, RdfError> = try BlankNode.new("bad.")
+    assert bad_bn.is_err()
+    let bad_lt: Result<Literal, RdfError> = try Literal.typed("x", RDF_LANG_STRING)
+    assert bad_lt.is_err()
+    let bad_lang: Result<Literal, RdfError> = try Literal.lang("x", "en-")
+    assert bad_lang.is_err()
+
+    let e: RdfError = .UnknownPrefix { at: 10u64, prefix: "foo" }
+    assert e.format().contains("foo")
+
+    // Empty and comment-only documents produce 0 triples/quads
+    assert parse_turtle("# only comment\n   \t\n")?.len() == 0u64
+    assert parse_trig("# comment\n")?.len() == 0u64
+    assert parse_ntriples("# comment\n\r\n")?.len() == 0u64
+    assert parse_nquads("")?.len() == 0u64
+}
