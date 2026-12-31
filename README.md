@@ -1,5 +1,9 @@
 # `rdf_turtle` — Pure Blood W3C RDF 1.1 Turtle, TriG, N-Triples, N-Quads & RDF-star
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/rdf-turtle@v0.1.0 --name rdf_turtle` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Zero-dependency, `caps: []`, `0 unsafe`, freestanding `wasm32-unknown-unknown`-compatible parser, RFC 3986 / RFC 3987 IRI resolver, and canonical serializer for the W3C RDF 1.1 terse serialization family in **Blood `v0.0.26`**.
 
 ## Highlights
@@ -100,6 +104,27 @@ let trig: str = rdf_turtle.to_trig(quads.view_of(), wopts)
 
 - `rdf_turtle` operates strictly on in-memory `[u8]` slices (no file/socket streaming readers) to preserve `caps: []` purity and freestanding WASM32 portability.
 - Notation3 (N3) formulas/variables (`?x`, `=>`) and RDF 1.2 directional language tags (`--ltr`/`--rtl`) / annotation blocks (`{| ... |}`) are out of scope for `v0.1.0`.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `oxrdf` 0.3.6 + `oxttl` 0.2.6 using identical fixtures, identical FNV-1a 64-bit output checksums (`10559884600919326557`), ABBA interleaving, and `5×` liveness gates. Full harness and all 108 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 103-rdf-turtle Benchmark Workload (W3C RDF 1.1 Turtle Parsing & IRI Resolution)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.622 ms/call | 2.952 ms/call | **Blood 4.75× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2152 KiB | 2420 KiB | -11% |
+| **Native ELF binary** (stripped release) | 256.7 KiB | 472.2 KiB | -46% |
+| **Release build time** (cold) | 3.0s | 8.3s | 2.8× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.192 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 133.3 KiB / **43.9 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 90.7 KiB / **36.6 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0` (1.10s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 4.75× faster natively** (`0.622 ms` vs `2.952 ms`) and Blood runs **100% freestanding in WASM32** (`1.192 ms`, `36.6 KiB` `Oz` gz, `0` host imports), whereas `oxrdf` 0.3.6 + `oxttl` 0.2.6 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -46% native ELF, and -11% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
